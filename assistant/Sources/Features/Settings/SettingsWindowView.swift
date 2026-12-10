@@ -200,10 +200,10 @@ struct SettingsWindowView: View {
 
     private var preferenceSection: some View {
         Section("预约偏好") {
-            Toggle("一键预约（单击可约场地或时段即提交）", isOn: Binding(
+            Toggle("图书馆和体育场馆一键预约（单击即提交）", isOn: Binding(
                 get: { manager.settings.oneTapBookingEnabled },
                 set: { manager.settings.oneTapBookingEnabled = $0 }
-            ))
+            )).help("单击可约场地或时段即提交。学生社区空间在学校页面预约。")
 
             Picker("图书馆默认时长", selection: Binding(
                 get: { manager.settings.defaultBookingMinutes },
@@ -269,7 +269,7 @@ struct SettingsWindowView: View {
             }
 
             HStack {
-                Toggle("预约开始前 15 分钟提醒", isOn: Binding(
+                Toggle("图书馆和体育场馆预约开始前 15 分钟提醒", isOn: Binding(
                     get: { manager.settings.remindersEnabled },
                     set: { enabled in
                         Task { await manager.setRemindersEnabled(enabled) }

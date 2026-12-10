@@ -145,6 +145,8 @@ public final class AuthenticationManager {
             credentialIssue = "无法写入本机加密存储，请检查磁盘权限"
             throw KeychainError.encodingFailed
         }
+        // Credentials were explicitly replaced. Retire any pending portal action and saved school profile.
+        CommunityPortal.invalidate(defaults: defaults)
         credentialBackend = .localEncrypted
         credentialIssue = nil
         defaults.set(true, forKey: Self.hasCredentialsFlagKey)
@@ -174,6 +176,7 @@ public final class AuthenticationManager {
     }
 
     public func clearCredentials() {
+        CommunityPortal.invalidate(defaults: defaults)
         secrets.setValue(nil, for: Self.storedCredentialsAccount)
         defaults.set(false, forKey: Self.hasCredentialsFlagKey)
         hasSavedCredentials = false
@@ -286,6 +289,7 @@ public final class AuthenticationManager {
     }
 
     public func clearLocalSessions(includeSavedCredentials: Bool = false) async {
+        if !includeSavedCredentials { CommunityPortal.invalidate(defaults: defaults) }
         await clearLibrarySession()
         await clearSportsSession()
         if includeSavedCredentials {

@@ -3,6 +3,17 @@ import SwiftUI
 
 /// Shared colors and controls for the menu extra and desktop workspace.
 enum SZUTheme {
+    // Opaque supporting labels keep their contrast on both the window and control backgrounds.
+    // Native secondaryLabelColor becomes visibly weaker again when the window loses focus.
+    static let supportingText = Color(nsColor: NSColor(name: nil) { appearance in
+        let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return NSColor(srgbRed: dark ? 0.84 : 0.26, green: dark ? 0.85 : 0.28,
+                       blue: dark ? 0.87 : 0.31, alpha: 1)
+    })
+    static let heading = Font.system(size: 22, weight: .bold)
+    static let itemTitle = Font.system(size: 17, weight: .semibold)
+    static let reading = Font.system(size: 15)
+    static let supporting = Font.system(size: 13)
     static let cardRadius: CGFloat = 10
     static let tileRadius: CGFloat = 10
     static let panelWidth: CGFloat = 384
@@ -19,7 +30,26 @@ enum SZUTheme {
     static func success(_ opacity: Double = 1) -> Color { Color(nsColor: .systemGreen).opacity(opacity) }
     static func warning(_ opacity: Double = 1) -> Color { Color(nsColor: .systemOrange).opacity(opacity) }
     static func danger(_ opacity: Double = 1) -> Color { Color(nsColor: .systemRed).opacity(opacity) }
-    static func neutral(_ opacity: Double = 1) -> Color { Color(nsColor: .tertiaryLabelColor).opacity(opacity) }
+    static func neutral(_ opacity: Double = 1) -> Color { supportingText.opacity(opacity) }
+}
+
+/// Status always has a word and a symbol, including when the user distinguishes no colors.
+struct ReservationStatusTag: View {
+    let title: String
+    let available: Bool
+    @Environment(\.colorScheme) private var scheme
+    var body: some View {
+        Label(title, systemImage: available ? "checkmark.circle.fill" : "minus.circle")
+            .font(SZUTheme.supporting.weight(.semibold))
+            .foregroundStyle(available
+                ? (scheme == .dark ? Color(red: 0.75, green: 0.95, blue: 0.81) : Color(red: 0.04, green: 0.31, blue: 0.18))
+                : SZUTheme.supportingText)
+            .padding(.horizontal, 8).padding(.vertical, 3)
+            .background {
+                Capsule().fill(Color(nsColor: .controlBackgroundColor))
+                    .overlay { Capsule().fill((available ? Color.green : Color.gray).opacity(0.13)) }
+            }
+    }
 }
 
 // MARK: - Glass surface
@@ -87,8 +117,8 @@ struct SZUChip: View {
                     .lineLimit(1)
                 if let subtitle {
                     Text(subtitle)
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(isSelected ? Color.white.opacity(0.9) : Color.secondary)
+                        .font(SZUTheme.supporting)
+                        .foregroundStyle(isSelected ? Color.white.opacity(0.9) : SZUTheme.supportingText)
                         .lineLimit(1)
                 }
             }
@@ -184,16 +214,16 @@ struct SZUStatusPill: View {
     var body: some View {
         HStack(spacing: 4) {
             if let systemImage {
-                Image(systemName: systemImage).font(.system(size: 9, weight: .bold))
+                Image(systemName: systemImage).font(.system(size: 12, weight: .semibold))
             } else {
                 Circle().fill(tone.color).frame(width: 6, height: 6)
             }
             Text(text)
-                .font(.caption.weight(.medium))
+                .font(SZUTheme.supporting.weight(.semibold))
                 .lineLimit(1)
                 .fixedSize()
         }
-        .foregroundStyle(.secondary)
+        .foregroundStyle(SZUTheme.supportingText)
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
         .szuGlass(Capsule())
@@ -214,9 +244,8 @@ struct SZUNoticeBar: View {
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(tone.color)
             Text(text)
-                .font(.caption)
+                .font(SZUTheme.supporting)
                 .foregroundStyle(.primary)
-                .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 4)
             if let actionTitle, let action {
@@ -243,8 +272,8 @@ struct SZUFooterBar: View {
     var body: some View {
         HStack(spacing: 6) {
             Text(footerText)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(SZUTheme.supporting)
+                .foregroundStyle(SZUTheme.supportingText)
                 .monospacedDigit()
             Spacer()
             if isLoading {
@@ -252,7 +281,7 @@ struct SZUFooterBar: View {
             }
             Button(action: onRefresh) {
                 Label("刷新", systemImage: "arrow.clockwise")
-                    .font(.caption.weight(.medium))
+                    .font(SZUTheme.supporting.weight(.semibold))
                     .labelStyle(.titleAndIcon)
                     .foregroundStyle(.primary)
             }
@@ -294,8 +323,8 @@ struct SZUEmptyState: View {
                 .font(.subheadline.weight(.semibold))
             if let message, !message.isEmpty {
                 Text(message)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(SZUTheme.supporting)
+                    .foregroundStyle(SZUTheme.supportingText)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -336,27 +365,27 @@ struct SZUSlotTile: View {
         Button(action: action) {
             HStack(spacing: 4) {
                 Text(title)
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(SZUTheme.reading.weight(.semibold))
                     .monospacedDigit()
                     .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+                    .minimumScaleFactor(0.95)
                 if !alignLeading, let subtitle {
                     Spacer(minLength: 2)
                     Text(subtitle)
-                        .font(.system(size: 10))
+                        .font(SZUTheme.supporting)
                         .lineLimit(1)
-                        .foregroundStyle(isAvailable ? Color.secondary : Color(nsColor: .tertiaryLabelColor))
+                        .foregroundStyle(SZUTheme.supportingText)
                 } else if alignLeading, let subtitle {
                     Spacer(minLength: 2)
                     Text(subtitle)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
+                        .font(SZUTheme.supporting)
+                        .foregroundStyle(SZUTheme.supportingText)
                         .lineLimit(1)
                 }
             }
             .padding(.horizontal, 8)
             .frame(maxWidth: .infinity, minHeight: minHeight)
-            .foregroundStyle(isAvailable ? Color.primary : Color(nsColor: .tertiaryLabelColor))
+            .foregroundStyle(isAvailable ? Color.primary : SZUTheme.supportingText)
             .szuGlass(
                 RoundedRectangle(cornerRadius: SZUTheme.tileRadius, style: .continuous),
                 tint: isAvailable ? tint.opacity(isHovering ? 1.25 : 1) : Color(nsColor: .quaternaryLabelColor).opacity(0.25)

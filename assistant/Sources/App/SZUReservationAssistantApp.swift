@@ -7,9 +7,26 @@ final class SZUAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
+    // An explicit second open from Finder should reveal the workspace of this menu-bar app.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard !AppRuntime.isIsolated, let session = Self.session else { return true }
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["SZU_COMMUNITY_ACCOUNT_CHECK"] == "1" { return true }
+        #endif
+        if let window = sender.windows.first(where: { $0.isVisible && $0.canBecomeMain && !$0.isMiniaturized }) {
+            window.makeKeyAndOrderFront(nil)
+        } else { PinnedWindowController.shared.present(session: session) }
+        return false
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         if AppRuntime.isIsolated { IsolatedStorage.cleanUp() }
-        else { CampusNetworkController.shared.shutdown() }
+        else {
+            #if DEBUG
+            if ProcessInfo.processInfo.environment["SZU_COMMUNITY_ACCOUNT_CHECK"] == "1" { return }
+            #endif
+            CampusNetworkController.shared.shutdown()
+        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -23,6 +40,14 @@ final class SZUAppDelegate: NSObject, NSApplicationDelegate {
             #endif
             return
         }
+
+        #if DEBUG
+        // Explicit local acceptance check. The XCTest and preview isolates above still take precedence.
+        if ProcessInfo.processInfo.environment["SZU_COMMUNITY_ACCOUNT_CHECK"] == "1" {
+            CommunityPortal.open(.list)
+            return
+        }
+        #endif
 
         if let id = Bundle.main.bundleIdentifier,
            NSRunningApplication.runningApplications(withBundleIdentifier: id).contains(where: {

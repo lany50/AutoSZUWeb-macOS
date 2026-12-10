@@ -43,20 +43,20 @@ struct CampusNetworkTabView: View {
     }
 
     @ViewBuilder private var onboarding: some View {
-        Text(network.statusTitle).font(.headline)
+        Text(network.statusTitle).font(SZUTheme.heading)
         switch network.ownership {
         case .unconfigured:
             Text("只用预约可以跳过此项。填写并保存校园网账号后，助手才会启动校园网服务，按你保存的设置监测和认证。")
-                .foregroundStyle(.secondary)
+                .foregroundStyle(SZUTheme.supportingText)
             if let error = network.lastError { Text(error).foregroundStyle(.orange) }
             accountCard
         case .offerExisting:
             Text("检测到旧版的校园网设置。启用后沿用原账号和自动认证偏好，无需重新输入密码。深大助手的登录自启可在设置中单独开启。")
-                .foregroundStyle(.secondary)
+                .foregroundStyle(SZUTheme.supportingText)
             Button("启用已有校园网配置") { Task { await network.inspectStartup(acceptExisting: true) } }
                 .buttonStyle(.borderedProminent)
         case .conflict(let message):
-            Text(message).foregroundStyle(.secondary)
+            Text(message).foregroundStyle(SZUTheme.supportingText)
             DisclosureGroup("怎样从独立版切换") {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("如果想保留旧版管理网络，可以继续使用这里的预约功能。准备切换时，旧版支持的终端命令如下。")
@@ -74,29 +74,29 @@ struct CampusNetworkTabView: View {
 
     private var statusCard: some View {
         let snapshot = network.snapshot
-        return SZUCard(padding: 12) {
+        return SZUCard(padding: 16) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
                     Circle()
                         .fill(stateColor)
                         .frame(width: 8, height: 8)
                     Text(network.statusTitle)
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(SZUTheme.heading)
                     Spacer()
                     if !network.engineVersion.isEmpty {
                         Text("内核 \(network.engineVersion)")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
+                            .font(SZUTheme.supporting)
+                            .foregroundStyle(SZUTheme.supportingText)
                             .monospacedDigit()
                     }
                 }
 
                 Text(network.isEngineRunning ? snapshot.summary : (network.lastError ?? "正在安装/启动认证内核…"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(SZUTheme.reading)
+                    .foregroundStyle(SZUTheme.supportingText)
                     .fixedSize(horizontal: false, vertical: true)
 
-                HStack(spacing: 6) {
+                WrappingFlowLayout(horizontalSpacing: 8, verticalSpacing: 6) {
                     infoChip(snapshot.networkLabel.isEmpty ? "网络识别中" : snapshot.networkLabel)
                     if !snapshot.ip.isEmpty {
                         infoChip(snapshot.ip)
@@ -104,22 +104,21 @@ struct CampusNetworkTabView: View {
                     if snapshot.latencyMs >= 0 {
                         infoChip("\(snapshot.latencyMs) ms")
                     }
-                    Spacer(minLength: 0)
                 }
 
                 if !snapshot.lastAuthTime.isEmpty {
                     Text("最近认证 \(snapshot.lastAuthTime) · \(snapshot.lastAuthMethod)\(snapshot.lastAuthOK ? " · 已接受" : "")")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .font(SZUTheme.supporting)
+                        .foregroundStyle(SZUTheme.supportingText)
                 } else if !snapshot.retryText.isEmpty {
                     Text(snapshot.retryText)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .font(SZUTheme.supporting)
+                        .foregroundStyle(SZUTheme.supportingText)
                 }
 
                 if let updated = snapshot.updatedAt, Date().timeIntervalSince(updated) > 20 {
                     Text("状态已 \(Int(Date().timeIntervalSince(updated))) 秒未更新")
-                        .font(.caption2)
+                        .font(SZUTheme.supporting)
                         .foregroundStyle(SZUTheme.warning())
                 }
             }
@@ -139,8 +138,8 @@ struct CampusNetworkTabView: View {
 
     private func infoChip(_ text: String) -> some View {
         Text(text)
-            .font(.caption2.weight(.medium))
-            .foregroundStyle(.secondary)
+            .font(SZUTheme.supporting.weight(.semibold))
+            .foregroundStyle(SZUTheme.supportingText)
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
             .background(Color.primary.opacity(0.06), in: Capsule())
@@ -183,17 +182,17 @@ struct CampusNetworkTabView: View {
                 ))
                 .toggleStyle(.switch)
                 .disabled(AppRuntime.isIsolated)
-                .controlSize(.mini)
-                .font(.caption)
+                .controlSize(.regular)
+                .font(SZUTheme.reading)
 
                 Spacer()
 
                 Button("打开认证日志") {
                     if !AppRuntime.isIsolated { NSWorkspace.shared.open(networkLogDirectory) }
                 }
-                .buttonStyle(.plain)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .buttonStyle(.borderless)
+                .font(SZUTheme.reading)
+                .foregroundStyle(SZUTheme.supportingText)
             }
         }
     }
@@ -207,24 +206,24 @@ struct CampusNetworkTabView: View {
     // MARK: - 诊断
 
     private var diagnosticCard: some View {
-        SZUCard(padding: 12) {
+        SZUCard(padding: 16) {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Label("诊断结果", systemImage: "checklist")
-                        .font(.caption.weight(.semibold))
+                        .font(SZUTheme.itemTitle)
                     Spacer()
                     Button {
                         network.clearDiagnostics()
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(SZUTheme.supportingText)
                     }
                     .buttonStyle(.plain)
                 }
                 ForEach(Array(network.diagnosticLines.enumerated()), id: \.offset) { _, line in
                     Text(line)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .font(SZUTheme.supporting)
+                        .foregroundStyle(SZUTheme.supportingText)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -234,11 +233,11 @@ struct CampusNetworkTabView: View {
     // MARK: - 账号
 
     private var accountCard: some View {
-        SZUCard(padding: 12) {
+        SZUCard(padding: 16) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Label("校园网账号", systemImage: "person.badge.key")
-                        .font(.caption.weight(.semibold))
+                        .font(SZUTheme.itemTitle)
                     Spacer()
                     Button(isEditingAccount ? "收起" : network.credentialsSaved ? "修改" : "填写账号") {
                         withAnimation(.snappy(duration: 0.15)) {
@@ -247,26 +246,26 @@ struct CampusNetworkTabView: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(SZUTheme.reading)
+                    .foregroundStyle(SZUTheme.supportingText)
                 }
 
                 Text(network.accountHint.isEmpty ? "尚未保存账号" : network.accountHint)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(SZUTheme.reading)
+                    .foregroundStyle(SZUTheme.supportingText)
 
                 if isEditingAccount {
                     TextField("校园网账号（校园卡号）", text: $accountInput)
                         .textFieldStyle(.roundedBorder)
-                        .font(.caption)
+                        .font(SZUTheme.reading)
                     SecureField("校园网密码", text: $passwordInput)
                         .textFieldStyle(.roundedBorder)
-                        .font(.caption)
+                        .font(SZUTheme.reading)
 
                     HStack {
                         if let saveMessage {
                             Text(saveMessage)
-                                .font(.caption2)
+                                .font(SZUTheme.supporting)
                                 .foregroundStyle(saveMessage.hasPrefix("已") ? SZUTheme.success() : SZUTheme.danger())
                         }
                         Spacer()
@@ -282,19 +281,19 @@ struct CampusNetworkTabView: View {
                             }
                         } label: {
                             if network.isSavingCredentials {
-                                ProgressView().controlSize(.mini)
+                                ProgressView().controlSize(.regular)
                             } else {
                                 Text(network.ownership == .unconfigured ? "保存并启用" : "保存")
                             }
                         }
-                        .controlSize(.small)
+                        .controlSize(.regular)
                         .szuProminentButton()
                         .disabled(network.isSavingCredentials || AppRuntime.isIsolated)
                     }
 
                     Text("密码用内核自己的 AES-GCM 存储加密保存，只存在本机。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(SZUTheme.reading)
+                        .foregroundStyle(SZUTheme.supportingText)
                 }
             }
         }
@@ -303,26 +302,26 @@ struct CampusNetworkTabView: View {
     // MARK: - 事件
 
     private var eventsCard: some View {
-        SZUCard(padding: 12) {
+        SZUCard(padding: 16) {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Label("最近故障与恢复", systemImage: "clock.arrow.circlepath")
-                        .font(.caption.weight(.semibold))
+                        .font(SZUTheme.itemTitle)
                     Spacer()
                     Button("刷新") { network.loadEvents() }
                         .buttonStyle(.plain)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .font(SZUTheme.supporting)
+                        .foregroundStyle(SZUTheme.supportingText)
                 }
                 ForEach(network.events) { event in
                     VStack(alignment: .leading, spacing: 1) {
                         Text(event.title)
-                            .font(.caption2)
+                            .font(SZUTheme.supporting)
                             .foregroundStyle(.primary)
                         Text("\(event.time) · \(event.detail)")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(2)
+                            .font(SZUTheme.supporting)
+                            .foregroundStyle(SZUTheme.supportingText)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }

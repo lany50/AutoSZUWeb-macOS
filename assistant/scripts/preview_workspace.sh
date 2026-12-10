@@ -20,8 +20,12 @@ capture_screen() {
 }
 capture_screen quick quick 图书馆 980 light 0
 capture_screen library 1 图书馆 980 light 1
+capture_screen library-compact 1 图书馆 515 dark 1
 capture_screen sports 1 体育场馆 980 light 1
 capture_screen sports-compact 1 体育场馆 635 dark 1
+capture_screen community 1 学生社区空间 980 light 1
+capture_screen community-compact 1 学生社区空间 515 dark 1
 capture_screen orders 1 我的预约 980 light 0
+capture_screen orders-compact 1 我的预约 515 dark 0
 capture_screen campus 1 校园网 980 dark 0
 capture_screen settings settings 图书馆 980 light 0

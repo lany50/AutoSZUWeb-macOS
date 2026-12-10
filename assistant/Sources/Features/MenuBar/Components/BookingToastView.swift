@@ -15,13 +15,12 @@ struct BookingToastView: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(toast.title)
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(2)
+                    .font(SZUTheme.itemTitle)
+                    .fixedSize(horizontal: false, vertical: true)
                 if let detail = toast.detail, !detail.isEmpty {
                     Text(detail)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                        .font(SZUTheme.supporting)
+                        .foregroundStyle(SZUTheme.supportingText)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -38,11 +37,12 @@ struct BookingToastView: View {
                 onDismiss()
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(SZUTheme.supportingText)
                     .padding(3)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("关闭预约结果")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)

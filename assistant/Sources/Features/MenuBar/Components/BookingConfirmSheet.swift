@@ -23,31 +23,72 @@ enum LibraryTimePickerHelper {
     }
 }
 
-/// Keep the result list visible when inspecting a selection. Window width changes never open another window.
+/// On compact windows, the selection becomes a detail page with a single scroll area.
+/// Larger windows can retain the list when both columns have enough reading width.
+enum ReservationLayout { static let splitThreshold: CGFloat = 748 }
+
 struct AvailabilityWorkspace<Results: View, Detail: View>: View {
     let hasSelection: Bool
+    var back: (() -> Void)? = nil
     @ViewBuilder let results: () -> Results
     @ViewBuilder let detail: () -> Detail
     var body: some View {
         GeometryReader { geometry in
-            if geometry.size.width >= 660 {
+            if !hasSelection {
+                results().frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if geometry.size.width >= ReservationLayout.splitThreshold {
                 HStack(spacing: 0) {
                     results().frame(maxWidth: .infinity, maxHeight: .infinity)
                     Divider()
-                    ScrollView { detail().padding(18).frame(maxWidth: .infinity, alignment: .leading) }
-                        .frame(width: min(300, geometry.size.width * 0.38))
+                    detailScroll.frame(width: min(465, max(342, geometry.size.width * 0.46)))
                 }
             } else {
-                VStack(spacing: 0) {
-                    results().frame(maxWidth: .infinity, maxHeight: .infinity)
-                    if hasSelection {
+                VStack(alignment: .leading, spacing: 0) {
+                    if let back {
+                        Button(action: back) {
+                            Label("返回场地列表", systemImage: "chevron.backward")
+                        }
+                        .controlSize(.regular)
+                        .padding(.horizontal, 18).padding(.vertical, 8)
                         Divider()
-                        ScrollView { detail().padding(12).frame(maxWidth: .infinity, alignment: .leading) }
-                            .frame(height: min(210, geometry.size.height * 0.52))
                     }
+                    detailScroll
                 }
             }
         }
+    }
+    private var detailScroll: some View {
+        ScrollView {
+            detail().padding(18).frame(maxWidth: .infinity, alignment: .leading)
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+struct AvailabilityResultsHeader: View {
+    let title: String
+    let count: Int
+    let selectEnabled: Bool
+    @Binding var onlyAvailable: Bool
+    let select: () -> Void
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) { heading; Spacer(minLength: 8); controls }
+            VStack(alignment: .leading, spacing: 7) { heading; controls }
+        }
+        .controlSize(.regular).padding(.horizontal, 16).padding(.vertical, 9)
+    }
+    private var heading: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(title).font(SZUTheme.itemTitle)
+            Text(String(count)).font(SZUTheme.reading).monospacedDigit().foregroundStyle(SZUTheme.supportingText)
+        }.fixedSize()
+    }
+    private var controls: some View {
+        HStack(spacing: 12) {
+            Toggle("仅可约", isOn: $onlyAvailable).toggleStyle(.checkbox)
+            Button("选第一个可约", action: select).disabled(!selectEnabled)
+        }.fixedSize()
     }
 }
 
@@ -57,7 +98,7 @@ struct BookingDetailPlaceholder: View {
         VStack(alignment: .leading, spacing: 9) {
             Image(systemName: "sidebar.trailing").font(.title2).foregroundStyle(.secondary)
             Text("预约详情").font(.headline)
-            Text(title).font(.callout).foregroundStyle(.secondary)
+            Text(title).font(SZUTheme.reading).foregroundStyle(SZUTheme.supportingText)
         }.padding(.vertical, 8)
     }
 }
@@ -77,7 +118,7 @@ struct AvailabilityStatus<Payload: Sendable>: View {
             status(message + (cached == nil ? "" : " · 上次结果仅供查看"), action: kind == .authExpired ? "登录" : "重试",
                    handler: kind == .authExpired ? login : retry)
         case .loaded(_, _, let source):
-            if source.isMock { Label("演示数据 · 不会提交真实预约", systemImage: "testtube.2").font(.caption).foregroundStyle(.secondary) }
+            if source.isMock { Label("演示数据 · 不会提交真实预约", systemImage: "testtube.2").font(SZUTheme.supporting).foregroundStyle(SZUTheme.supportingText) }
         }
     }
     private func status(_ text: String, action: String, handler: @escaping () -> Void) -> some View {
@@ -126,14 +167,14 @@ struct LibraryBookingDetail: View {
         let end = storedEnd ?? initialEnd(start)
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("预约详情").font(.subheadline).foregroundStyle(.secondary)
+                Text("图书馆预约").font(SZUTheme.supporting.weight(.semibold)).foregroundStyle(SZUTheme.supportingText)
                 Spacer()
                 Button(action: close) { Label("关闭详情", systemImage: "xmark").labelStyle(.iconOnly) }.buttonStyle(.borderless)
                     .accessibilityLabel("关闭预约详情").keyboardShortcut(.cancelAction)
             }
-            Text(cabin.name).font(.headline)
-            Text("\(cabin.campus.displayName) · \(cabin.floor) · \(cabin.capacityGroup.rawValue)").font(.callout)
-            Text("\(SZUDateFormatting.ymdString(from: selection.date))  ·  \(slot.rangeText)").font(.callout).monospacedDigit().foregroundStyle(.secondary)
+            Text(cabin.name).font(SZUTheme.heading)
+            Text("\(cabin.campus.displayName) · \(cabin.floor) · \(cabin.capacityGroup.rawValue)").font(SZUTheme.reading)
+            Text("\(SZUDateFormatting.ymdString(from: selection.date))  ·  \(slot.rangeText)").font(SZUTheme.reading.weight(.semibold)).monospacedDigit()
             if slot.status == .available, (cabin.minimumParticipants ?? 1) <= 1 {
                 HStack {
                     Picker("开始", selection: Binding(get: { start }, set: { value in
@@ -144,12 +185,12 @@ struct LibraryBookingDetail: View {
                     Picker("结束", selection: Binding(get: { end }, set: { value in
                         draft = .init(selectionID: selection.id, start: start, end: value)
                     })) { ForEach(options, id: \.self) { Text($0) } }
-                }.controlSize(.small)
+                }.controlSize(.regular)
                 Button(submitting ? "正在预约…" : "预约 \(start)–\(end)") {
                     guard let devId = Int(cabin.id) else { return }
                     submit(LibraryBookingRequest(devId: devId, cabinName: cabin.name, floor: cabin.floor,
                                                  date: selection.date, startTime: start, endTime: end))
-                }.buttonStyle(.borderedProminent).disabled(!enabled || !options.contains(end) || Int(cabin.id) == nil)
+                }.buttonStyle(.borderedProminent).controlSize(.large).disabled(!enabled || !options.contains(end) || Int(cabin.id) == nil)
             } else if let n = cabin.minimumParticipants, n > 1 {
                 Text("此空间至少需要 \(n) 人，请在官网添加同行人。").font(.callout)
             } else {

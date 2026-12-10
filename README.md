@@ -1,8 +1,10 @@
 # 深大助手 · AutoSZUWeb-macOS
 
-深大助手在同一枚 Mac 菜单栏图标下提供校园网认证、图书馆空间预约和体育场馆预约。这个仓库保留 AutoSZUWeb 的 macOS 内核、原有提交和 1.x 发布。深大助手 2.x 是面向 Apple Silicon 的合并版。
+深大助手把校园网认证和深大场地预约放进同一枚 Mac 菜单栏图标。可以预约图书馆、体育场馆和学生社区空间。这个仓库保留 AutoSZUWeb 的 macOS 内核、原有提交和 1.x 发布。深大助手 2.x 面向 Apple Silicon。
 
-**[下载最新版本](https://github.com/lany50/AutoSZUWeb-macOS/releases/latest)**　·　[从独立校园网工具迁移](assistant/docs/MIGRATION.md)　·　[查看所有版本](https://github.com/lany50/AutoSZUWeb-macOS/releases)
+**[下载最新正式版](https://github.com/lany50/AutoSZUWeb-macOS/releases/latest)**　·　[从独立校园网工具迁移](assistant/docs/MIGRATION.md)　·　[查看所有版本](https://github.com/lany50/AutoSZUWeb-macOS/releases)
+
+[v2.2.1 发布说明](docs/releases/2.2.1.md) · [下载 v2.2.1 安装包（DMG）](https://github.com/lany50/AutoSZUWeb-macOS/releases/download/v2.2.1/SZUAssistant-2.2.1-macOS-arm64.dmg)。已安装 v2.0.0 的用户可在助手中点「检查更新」。
 
 ## 安装
 
@@ -16,16 +18,17 @@
 
 - **校园网**可看认证状态、启动本人配置的认证、主动诊断。新用户保存账号后再启用；同时运行旧校园网工具时，按界面提示选择哪个程序管理网络。
 - **图书馆**按校区、日期、人数和早晚查看可约时段，核对实际起止时间后提交。**体育场馆**可筛选项目、场次、时间和场地。涉及付款时，助手定位到选中的学校订单，验证码及最终确认由本人完成。
-- **我的预约**汇总待支付、即将开始和历史记录，提供到场提醒。学校服务暂时离线时保留上次成功取得的记录。
+- **学生社区空间**可从菜单栏「约学生社区空间」或主窗口的 `⌘5` 进入。按社区、类型筛选，或搜索「有钢琴」「面试」等关键词。选好场地和日期后，可勾选 1 至 4 个半小时时段，连续或分开均可。再点一次取消，底部会显示总时长。按「预约所选时段」一起办理。开启自动登录并已保存校园账号时，助手会尝试登录学校系统；本人确认使用须知后，助手会把所选时段带入学校表单。最终提交由本人完成。[更多使用说明](assistant/README.md#学生社区空间)
+- **我的预约**汇总图书馆和体育场馆记录，提供到场提醒。社区空间使用学生事务服务中心自己的记录，需在「学生社区空间 → 预约记录」中查看，暂不计入菜单栏汇总及到场提醒。
 - **软件更新**在菜单栏面板或「设置 → 通用」点「检查更新」。默认每天检查，自动下载并安装可在设置中开启。发现兼容的新版本后，Sparkle 校验并安排安装。检查更新会访问 GitHub，不向更新服务上传校园账号、密码或预约记录。
 
 | 菜单栏快看 | 主窗口（演示数据） |
 | --- | --- |
-| ![菜单栏](assistant/docs/screenshots/v2.0/quick.png) | ![体育场馆](assistant/docs/screenshots/v1.4/sports.png) |
+| ![菜单栏](assistant/docs/screenshots/v2.2/quick.png) | ![体育场馆](assistant/docs/screenshots/v2.2/sports.png) |
 
 在[设置预览](assistant/docs/screenshots/v2.0/settings.png)中可以看到两个更新开关。截图来自不联网的演示模式，更新控件在此模式下置灰。
 
-图书馆预约服务及其校外代理仍使用 HTTP。若需登录图书馆，请使用可信校园网络或学校认可的安全接入方式。
+学生事务中心的场地服务、图书馆预约服务及其校外代理使用 HTTP。请在可信校园网或学校认可的安全接入方式下使用。如需登录，请先核对学校页面的域名。
 
 ## 与原作者版本怎么选
 

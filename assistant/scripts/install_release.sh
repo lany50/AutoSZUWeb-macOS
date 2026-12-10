@@ -29,7 +29,8 @@ while Date() < timeout {
 exit(1)
 SWIFT
 }
-if [[ -d "$DEST" ]] && diff -qr "$SOURCE" "$DEST" >/dev/null; then
+# Compare framework symlinks as links. macOS diff -r follows Sparkle's version aliases.
+if [[ -d "$DEST" ]] && changes="$(/usr/bin/rsync -rlcpni --delete "$SOURCE/" "$DEST/")" && [[ -z "$changes" ]]; then
     codesign --verify --deep --strict "$DEST"
     open -g "$DEST"
     verify_running

@@ -7,6 +7,7 @@ struct MyReservationsTabView: View {
     let onRequestLibraryLogin: () -> Void
     let onRequestSportsLogin: () -> Void
     let onPayOrder: (String) -> Void
+    let onOpenCommunityRecords: () -> Void
     var focusRowID: String? = nil
 
     var body: some View {
@@ -21,7 +22,7 @@ struct MyReservationsTabView: View {
                             if !rows.isEmpty {
                                 Section {
                                     ForEach(rows, id: \.rowID) { item in row(item).id(item.rowID) }
-                                } header: { Text("\(section.rawValue)（\(rows.count)）") }
+                                } header: { Text("\(section.rawValue)（\(rows.count)）").font(SZUTheme.itemTitle).foregroundStyle(.primary).textCase(nil) }
                             }
                         }
                     }
@@ -38,8 +39,19 @@ struct MyReservationsTabView: View {
                 ContentUnavailableView("预约记录未完整载入", systemImage: "calendar.badge.exclamationmark",
                     description: Text("请查看上方提示。恢复连接或登录后可以重新加载。"))
             } else {
-                ContentUnavailableView("暂无预约", systemImage: "calendar", description: Text("预约成功后，可以在这里支付、查看时间或管理到场提醒。"))
+                ContentUnavailableView("暂无图书馆或体育场馆预约", systemImage: "calendar", description: Text("预约成功后，可以在这里支付、查看时间或管理到场提醒。"))
             }
+            Divider()
+            HStack(spacing: 8) {
+                Image(systemName: "building.2").foregroundStyle(.secondary).accessibilityHidden(true)
+                Text("学生社区空间的预约记录由学校页面提供。")
+                    .font(SZUTheme.supporting).foregroundStyle(SZUTheme.supportingText).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                Button("查看记录", action: onOpenCommunityRecords)
+                    .controlSize(.regular)
+                    .disabled(AppRuntime.isIsolated)
+                    .accessibilityLabel("在学校页面查看学生社区空间预约记录")
+            }.padding(.horizontal, 14).padding(.vertical, 8)
         }
     }
 
@@ -66,25 +78,41 @@ struct MyReservationsTabView: View {
                 Button("重新加载") { Task { await manager.refreshMyReservations() } }
             }
         }
-        .font(.callout).controlSize(.small).padding(12)
+        .font(.callout).controlSize(.regular).padding(12)
     }
 
     private func row(_ item: MyReservationItem) -> some View {
         let stale = manager.staleReservationSources.contains(item.system)
-        return HStack(spacing: 12) {
-            Image(systemName: item.system == .library ? "books.vertical" : "sportscourt")
-                .foregroundStyle(.secondary).frame(width: 22).accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(item.title).font(.headline)
-                Text([item.dateText, item.timeRange, item.location].filter { !$0.isEmpty }.joined(separator: " · "))
-                    .foregroundStyle(.secondary)
-                HStack {
-                    Text("\(item.system.rawValue) · \(item.status == .upcoming && item.section(at: Date()) == .history ? "时段已结束" : item.status.rawValue)")
-                    if let price = item.priceText { Text(price) }
-                    if stale { Text("上次同步") }
-                }.font(.caption).foregroundStyle(.secondary)
+        return ViewThatFits(in: .horizontal) {
+            HStack(alignment: .top, spacing: 14) {
+                info(item, stale: stale).fixedSize(horizontal: true, vertical: true)
+                Spacer(minLength: 8)
+                rowActions(item, stale: stale)
             }
-            Spacer()
+            VStack(alignment: .leading, spacing: 9) {
+                info(item, stale: stale)
+                rowActions(item, stale: stale)
+            }
+        }
+        .controlSize(.regular)
+        .padding(.vertical, 8)
+    }
+
+    private func info(_ item: MyReservationItem, stale: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Label(item.title, systemImage: item.system == .library ? "books.vertical" : "sportscourt")
+                .font(SZUTheme.itemTitle)
+            Text([item.dateText, item.timeRange].filter { !$0.isEmpty }.joined(separator: "  "))
+                .font(SZUTheme.reading.weight(.semibold)).monospacedDigit()
+            if !item.location.isEmpty { Text(item.location).font(SZUTheme.reading) }
+            Text(([item.system.rawValue, item.status == .upcoming && item.section(at: Date()) == .history ? "时段已结束" : item.status.rawValue]
+                  + [item.priceText, stale ? "上次同步" : nil].compactMap { $0 }).joined(separator: " · "))
+                .font(SZUTheme.supporting).foregroundStyle(SZUTheme.supportingText)
+        }
+    }
+
+    private func rowActions(_ item: MyReservationItem, stale: Bool) -> some View {
+        HStack(spacing: 8) {
             if item.status == .pendingPayment, let id = item.paymentOrderID {
                 Button("支付") { onPayOrder(id) }.disabled(stale || item.isMockData || manager.isRefreshingReservations)
                     .buttonStyle(.borderedProminent)
@@ -107,7 +135,5 @@ struct MyReservationsTabView: View {
             } label: { Label("官网", systemImage: "arrow.up.right.square") }
             .accessibilityLabel("在学校官网查看\(item.title)")
         }
-        .controlSize(.small)
-        .padding(.vertical, 5)
     }
 }

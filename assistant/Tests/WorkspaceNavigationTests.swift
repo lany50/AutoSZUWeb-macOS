@@ -21,7 +21,9 @@ final class WorkspaceNavigationTests: XCTestCase {
         split.view.layoutSubtreeIfNeeded()
         XCTAssertGreaterThan(split.splitViewItems[1].viewController.view.bounds.width - compact, 280)
 
-        for (index, tab) in MenuBarTab.allCases.enumerated() {
+        // Spell out the existing shortcuts so reordering the sidebar cannot silently reassign them.
+        let destinations: [MenuBarTab] = [.library, .sports, .myReservations, .campusNetwork, .communitySpaces]
+        for (index, tab) in destinations.enumerated() {
             let key = String(index + 1)
             let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
                 timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: key,
@@ -32,8 +34,8 @@ final class WorkspaceNavigationTests: XCTestCase {
         window.close()
         let reopened = PinnedWindowController.shared.present(session: session, show: false)
         XCTAssertTrue(reopened === window)
-        XCTAssertEqual(reopened.title, MenuBarTab.campusNetwork.rawValue)
+        XCTAssertEqual(reopened.title, "学生社区空间")
         let nextSession = AssistantSession(manager: session.manager, defaults: session.defaults, network: session.network)
-        XCTAssertEqual(nextSession.tab, .campusNetwork)
+        XCTAssertEqual(nextSession.tab, .communitySpaces)
     }
 }
