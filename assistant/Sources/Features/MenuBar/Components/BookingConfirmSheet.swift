@@ -1,0 +1,161 @@
+import SwiftUI
+
+enum LibraryTimePickerHelper {
+    static func startOptions(in slot: LibraryTimeSlot, minDuration: Int = 30) -> [String] {
+        guard let a = LibrarySlotBuilder.parseHHMM(slot.startTime), let b = LibrarySlotBuilder.parseHHMM(slot.endTime),
+              b - a >= max(15, minDuration) else { return [] }
+        return stride(from: a, through: b - max(15, minDuration), by: 30).map(LibrarySlotBuilder.formatHHMM)
+    }
+
+    static func endOptions(for startText: String, in slot: LibraryTimeSlot, minDuration: Int = 30, maxDuration: Int = 180,
+                           requested: Int = 120) -> [String] {
+        guard let a = LibrarySlotBuilder.parseHHMM(startText), let b = LibrarySlotBuilder.parseHHMM(slot.endTime) else { return [] }
+        let first = a + max(15, minDuration), last = min(b, a + maxDuration)
+        guard last >= first else { return [] }
+        let preferred = min(max(first, a + requested), last)
+        return Set(Array(stride(from: first, through: last, by: 30)) + [preferred, last]).sorted().map(LibrarySlotBuilder.formatHHMM)
+    }
+
+    static func defaultEnd(for startText: String, in slot: LibraryTimeSlot, minDuration: Int = 30, maxDuration: Int = 180,
+                           requested: Int = 120) -> String {
+        guard let a = LibrarySlotBuilder.parseHHMM(startText), let b = LibrarySlotBuilder.parseHHMM(slot.endTime) else { return slot.endTime }
+        return LibrarySlotBuilder.formatHHMM(min(b, a + min(maxDuration, max(minDuration, requested))))
+    }
+}
+
+/// Keep the result list visible when inspecting a selection. Window width changes never open another window.
+struct AvailabilityWorkspace<Results: View, Detail: View>: View {
+    let hasSelection: Bool
+    @ViewBuilder let results: () -> Results
+    @ViewBuilder let detail: () -> Detail
+    var body: some View {
+        GeometryReader { geometry in
+            if geometry.size.width >= 660 {
+                HStack(spacing: 0) {
+                    results().frame(maxWidth: .infinity, maxHeight: .infinity)
+                    Divider()
+                    ScrollView { detail().padding(18).frame(maxWidth: .infinity, alignment: .leading) }
+                        .frame(width: min(300, geometry.size.width * 0.38))
+                }
+            } else {
+                VStack(spacing: 0) {
+                    results().frame(maxWidth: .infinity, maxHeight: .infinity)
+                    if hasSelection {
+                        Divider()
+                        ScrollView { detail().padding(12).frame(maxWidth: .infinity, alignment: .leading) }
+                            .frame(height: min(210, geometry.size.height * 0.52))
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct BookingDetailPlaceholder: View {
+    let title: String
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Image(systemName: "sidebar.trailing").font(.title2).foregroundStyle(.secondary)
+            Text("预约详情").font(.headline)
+            Text(title).font(.callout).foregroundStyle(.secondary)
+        }.padding(.vertical, 8)
+    }
+}
+
+struct AvailabilityStatus<Payload: Sendable>: View {
+    let state: DataLoadState<Payload>
+    let retry: () -> Void
+    let login: () -> Void
+    @ViewBuilder var body: some View {
+        switch state {
+        case .idle, .loading:
+            HStack { ProgressView().controlSize(.small); Text("正在更新可约信息…").foregroundStyle(.secondary) }
+                .font(.callout)
+        case .stale(_, _, _, let reason):
+            status(reason + "，刷新后可预约", action: "刷新", handler: retry)
+        case .failed(let kind, let message, let cached, _):
+            status(message + (cached == nil ? "" : " · 上次结果仅供查看"), action: kind == .authExpired ? "登录" : "重试",
+                   handler: kind == .authExpired ? login : retry)
+        case .loaded(_, _, let source):
+            if source.isMock { Label("演示数据 · 不会提交真实预约", systemImage: "testtube.2").font(.caption).foregroundStyle(.secondary) }
+        }
+    }
+    private func status(_ text: String, action: String, handler: @escaping () -> Void) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Image(systemName: "exclamationmark.circle").foregroundStyle(.orange)
+            Text(text).font(.callout).fixedSize(horizontal: false, vertical: true)
+            Spacer()
+            Button(action, action: handler).controlSize(.small)
+        }
+    }
+}
+
+struct LibraryBookingDetail: View {
+    let selection: LibraryBookingSelection
+    let minutes: Int
+    let enabled: Bool
+    let submitting: Bool
+    let submit: (LibraryBookingRequest) -> Void
+    let official: () -> Void
+    let close: () -> Void
+    @Binding var draft: LibraryTimeDraft?
+
+    init(selection: LibraryBookingSelection, draft: Binding<LibraryTimeDraft?>, minutes: Int, enabled: Bool, submitting: Bool,
+         submit: @escaping (LibraryBookingRequest) -> Void, official: @escaping () -> Void, close: @escaping () -> Void) {
+        self.selection = selection; _draft = draft; self.minutes = minutes; self.enabled = enabled; self.submitting = submitting
+        self.submit = submit; self.official = official; self.close = close
+    }
+
+    private var start: String {
+        if let draft, draft.selectionID == selection.id,
+           LibraryTimePickerHelper.startOptions(in: selection.slot, minDuration: selection.cabin.minResvMinutes).contains(draft.start) {
+            return draft.start
+        }
+        return selection.slot.startTime
+    }
+    private func initialEnd(_ value: String) -> String {
+        LibraryTimePickerHelper.defaultEnd(for: value, in: selection.slot, minDuration: selection.cabin.minResvMinutes,
+                                          maxDuration: selection.cabin.maxResvMinutes, requested: minutes)
+    }
+
+    var body: some View {
+        let cabin = selection.cabin, slot = selection.slot
+        let options = LibraryTimePickerHelper.endOptions(for: start, in: slot, minDuration: cabin.minResvMinutes,
+                                                        maxDuration: cabin.maxResvMinutes, requested: minutes)
+        let storedEnd = draft.flatMap { $0.selectionID == selection.id && $0.start == start && options.contains($0.end) ? $0.end : nil }
+        let end = storedEnd ?? initialEnd(start)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("预约详情").font(.subheadline).foregroundStyle(.secondary)
+                Spacer()
+                Button(action: close) { Label("关闭详情", systemImage: "xmark").labelStyle(.iconOnly) }.buttonStyle(.borderless)
+                    .accessibilityLabel("关闭预约详情").keyboardShortcut(.cancelAction)
+            }
+            Text(cabin.name).font(.headline)
+            Text("\(cabin.campus.displayName) · \(cabin.floor) · \(cabin.capacityGroup.rawValue)").font(.callout)
+            Text("\(SZUDateFormatting.ymdString(from: selection.date))  ·  \(slot.rangeText)").font(.callout).monospacedDigit().foregroundStyle(.secondary)
+            if slot.status == .available, (cabin.minimumParticipants ?? 1) <= 1 {
+                HStack {
+                    Picker("开始", selection: Binding(get: { start }, set: { value in
+                        draft = .init(selectionID: selection.id, start: value, end: initialEnd(value))
+                    })) {
+                        ForEach(LibraryTimePickerHelper.startOptions(in: slot, minDuration: cabin.minResvMinutes), id: \.self) { Text($0) }
+                    }
+                    Picker("结束", selection: Binding(get: { end }, set: { value in
+                        draft = .init(selectionID: selection.id, start: start, end: value)
+                    })) { ForEach(options, id: \.self) { Text($0) } }
+                }.controlSize(.small)
+                Button(submitting ? "正在预约…" : "预约 \(start)–\(end)") {
+                    guard let devId = Int(cabin.id) else { return }
+                    submit(LibraryBookingRequest(devId: devId, cabinName: cabin.name, floor: cabin.floor,
+                                                 date: selection.date, startTime: start, endTime: end))
+                }.buttonStyle(.borderedProminent).disabled(!enabled || !options.contains(end) || Int(cabin.id) == nil)
+            } else if let n = cabin.minimumParticipants, n > 1 {
+                Text("此空间至少需要 \(n) 人，请在官网添加同行人。").font(.callout)
+            } else {
+                Text(slot.note ?? slot.status.displayName).font(.callout)
+            }
+            Button("在官网查看", action: official).buttonStyle(.link)
+        }
+    }
+}

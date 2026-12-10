@@ -70,9 +70,11 @@ namespace NetStats
 - (void)showDiagnosticText:(NSString*)text;
 @end
 @interface FixtureStatusController : AutoSZUWebStatusController
+@property(nonatomic, copy) NSURL* lastLoginPage;
 @end
 @implementation FixtureStatusController
 - (BOOL)showSpeed { return showSpeed; }
+- (void)openLoginPage:(NSURL*)url { self.lastLoginPage = url; }
 @end
 
 int main()
@@ -171,7 +173,28 @@ int main()
         Check(!Status::ManualAuthPending(), "click during authentication does not queue another login");
         [controller refresh];
         Check(![[controller valueForKey:@"manualItem"] isEnabled], "manual authentication button disables during work");
+        NSMenu* menu = [controller valueForKey:@"menu"];
+        Status::SetAutoAuth(false);
+        [controller refresh];
+        const int attemptsBeforeBrowser = Status::Get().authCount;
+        for (NSArray<NSString*>* entry in @[
+            @[@"手动认证（教学办公区）…", @"https://net.szu.edu.cn/"],
+            @[@"手动认证（宿舍区）…", @"http://172.30.255.42/"]
+        ])
+        {
+            NSMenuItem* item = [menu itemWithTitle:entry[0]];
+            Check(item.enabled, "browser login stays available with automatic login disabled and a retry in progress");
+            controller.lastLoginPage = nil;
+            if (item.enabled) [menu performActionForItemAtIndex:[menu indexOfItem:item]];
+            Check([controller.lastLoginPage.absoluteString isEqualToString:entry[1]], "browser menu action opens the area's login page");
+        }
         Status::EndAuth();
+        NSMenuItem* teachingPage = [menu itemWithTitle:@"手动认证（教学办公区）…"];
+        if (teachingPage.enabled) [menu performActionForItemAtIndex:[menu indexOfItem:teachingPage]];
+        const auto afterBrowser = Status::Get();
+        Check(!afterBrowser.manualAuthPending && afterBrowser.authCount == attemptsBeforeBrowser &&
+              afterBrowser.state == Status::State::Paused && !afterBrowser.autoAuth,
+              "opening the browser leaves saved-account retries and connectivity status alone");
 
         NetStats::Sampler sampler;
         NetStats::Counters counter;

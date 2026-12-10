@@ -119,18 +119,7 @@ namespace
                 const auto response = nlohmann::json::parse(
                     start != std::string::npos && end != std::string::npos && end > start
                         ? body.substr(start + 1, end - start - 1) : body);
-                const auto msg = response.find("msg");
-                outcome.message = msg != response.end() && msg->is_string()
-                    ? msg->get<std::string>() : "认证接口未提供结果说明";
-                outcome.ok = EPortal::LoginSucceeded(response);
-                outcome.failure = outcome.ok ? Auth::Failure::None
-                    : Auth::ClassifyRejection(outcome.message);
-                const auto result = response.find("result");
-                if (result != response.end() && (result->is_number() || result->is_string()))
-                    outcome.message += " [result=" + result->dump() + "]";
-                const auto ret = response.find("ret_code");
-                if (ret != response.end() && (ret->is_number() || ret->is_string()))
-                    outcome.message += " [ret_code=" + ret->dump() + "]";
+                EPortal::ReadOutcome(response, outcome);
             }
             catch (...)
             {
@@ -173,7 +162,7 @@ Auth::Result Authenticate(const std::string& account, const std::string& passwor
         return Operation::IsCancelled(cancelled) ||
             Observation::ReadEnvironment().Key() != current.Key();
     };
-    const auto checked = Observation::DetectCampus(current, stale);
+    auto checked = Observation::DetectCampus(current, stale);
     if (stale())
     {
         result.failure = Auth::Failure::Cancelled;
@@ -186,11 +175,55 @@ Auth::Result Authenticate(const std::string& account, const std::string& passwor
         result.message = checked.evidence;
         return result;
     }
+    if (checked.portal != context.portal)
+    {
+        result.failure = Auth::Failure::SessionChanged;
+        result.message = Auth::FailureName(result.failure);
+        return result;
+    }
+    if (checked.acId.empty() && !context.acId.empty()) checked.acId = context.acId;
+    if (checked.redirectUrl.empty() && !context.redirectUrl.empty()) checked.redirectUrl = context.redirectUrl;
     if (!manual && checked.session == Observation::Session::Online)
     {
         result.alreadyOnline = true;
         result.message = "门户会话已经在线，正在复查外网";
         return result;
+    }
+    if ((!manual && checked.session == Observation::Session::Unknown) ||
+        (manual && checked.session == Observation::Session::Online))
+    {
+        // A manual click can be an attempt to repair a broken data path. A timeout
+        // on that path cannot authorize another password submission to an online session.
+        const auto direct = Observation::CheckInternet(&current, 3000, false, &checked, stale);
+        if (stale() || direct.cancelled)
+        {
+            result.failure = Auth::Failure::Cancelled;
+            result.message = Auth::FailureName(result.failure);
+            return result;
+        }
+        if (direct.state == Observation::Internet::Online)
+        {
+            result.alreadyOnline = true;
+            result.message = "物理网络已可上网，正在复查默认出口";
+            return result;
+        }
+        if (direct.state != Observation::Internet::Captive || !direct.campusIntercept)
+        {
+            if (checked.session == Observation::Session::Online)
+            {
+                result.alreadyOnline = true;
+                result.message = "门户报告已有会话，物理直连未通过；未重复提交密码";
+                return result;
+            }
+            result.failure = Auth::Failure::SessionChanged;
+            result.message = Auth::FailureName(result.failure);
+            return result;
+        }
+        if (checked.portal == Observation::Portal::Teaching)
+        {
+            if (!direct.acId.empty()) checked.acId = direct.acId;
+            if (!direct.redirectUrl.empty()) checked.redirectUrl = direct.redirectUrl;
+        }
     }
     if (checked.portal == Observation::Portal::Dormitory)
         result = LoginDormitory(account, password, checked, stale);

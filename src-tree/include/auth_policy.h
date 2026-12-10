@@ -7,7 +7,7 @@
 namespace Auth
 {
     enum class Failure { None, Transport, Server, Credentials, AccountRestricted,
-                         Rejected, Protocol, NotCampus, Cancelled, Busy };
+                         UnknownAcType, Rejected, Protocol, NotCampus, Cancelled, Busy, SessionChanged };
 
     inline const char* FailureName(Failure kind)
     {
@@ -18,11 +18,13 @@ namespace Auth
             case Failure::Server: return "认证服务异常";
             case Failure::Credentials: return "账号或密码被拒绝";
             case Failure::AccountRestricted: return "账号状态或设备数量受限";
+            case Failure::UnknownAcType: return "门户无法识别接入控制器类型";
             case Failure::Rejected: return "认证被拒绝";
             case Failure::Protocol: return "认证响应异常";
             case Failure::NotCampus: return "未确认校园网环境";
             case Failure::Cancelled: return "网络或配置已变化，本次操作已结束";
             case Failure::Busy: return "已有认证正在进行";
+            case Failure::SessionChanged: return "门户或认证状态已变化，等待重新检查";
         }
         return "未知";
     }
@@ -31,6 +33,9 @@ namespace Auth
     {
         std::transform(message.begin(), message.end(), message.begin(),
             [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (message.find("unknow ac-type") != std::string::npos ||
+            message.find("unknown ac-type") != std::string::npos)
+            return Failure::UnknownAcType;
         // LDAP backend failures are not proof of a wrong password.
         if (message.find("ldap_bind") != std::string::npos ||
             message.find("e2901") != std::string::npos ||
@@ -80,6 +85,7 @@ namespace Auth
             attempts = failure == kind ? attempts + 1 : 1;
             failure = kind;
             blocked = kind == Failure::Credentials || kind == Failure::AccountRestricted ||
+                kind == Failure::UnknownAcType ||
                 ((kind == Failure::Rejected || kind == Failure::Protocol) && attempts >= 3);
             if (blocked) { nextAttempt = 0; return; }
             int base = kind == Failure::Server ? 120 :

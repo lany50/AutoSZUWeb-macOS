@@ -196,6 +196,23 @@ namespace
         }
         if (!missing) return {};
 
+        const char* dataOverride = std::getenv("AUTOSZUWEB_DATA_ROOT");
+        const char* keychainOverride = std::getenv("AUTOSZUWEB_KEYCHAIN_SERVICE");
+        const bool isolatedLocalOnly = (dataOverride && *dataOverride) && !(keychainOverride && *keychainOverride);
+        if (isolatedLocalOnly)
+        {
+            std::vector<unsigned char> key(CredentialCrypto::kAesKeySize);
+            const OSStatus randomStatus = SecRandomCopyBytes(kSecRandomDefault, key.size(), key.data());
+            if (randomStatus != errSecSuccess)
+            {
+                CredentialCrypto::SetError("生成本机凭据密钥失败：" + MacStatusMessage(randomStatus));
+                return {};
+            }
+            if (!WriteMacKeyFile(key)) return {};
+            CredentialCrypto::ClearError();
+            return key;
+        }
+
         OSStatus status = errSecSuccess;
         KeychainReadResult initialRead = ReadMacKeychainKeyTimed(60000);
         status = initialRead.status;
@@ -310,42 +327,121 @@ namespace
         while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
         return false;
     }
+    fs::path LaunchAgentPlistPath()
+    {
+        const char* launchAgentOverride = std::getenv("AUTOSZUWEB_LAUNCH_AGENT_DIR");
+        if (launchAgentOverride && *launchAgentOverride)
+            return fs::u8path(launchAgentOverride) / (std::string(kMacLaunchAgentLabel) + ".plist");
+        const char* home = std::getenv("HOME");
+        if (!home || !*home) return {};
+        return fs::u8path(home) / "Library" / "LaunchAgents" /
+            (std::string(kMacLaunchAgentLabel) + ".plist");
+    }
+
+    std::string LaunchAgentPlistContents(const fs::path& executable)
+    {
+        const fs::path logDirectory = GetUsersFolderPath() / "AutoSZUWeb" / "logs";
+        return PlatformSupport::BuildLaunchAgentPlist(
+            executable.u8string(),
+            (logDirectory / "launchd.out.log").u8string(),
+            (logDirectory / "launchd.err.log").u8string());
+    }
+}
+
+fs::path GetExecutablePath()
+{
+    return CurrentExecutablePath();
+}
+
+bool IsAutoStartRegistered()
+{
+    const fs::path executable = CurrentExecutablePath();
+    const fs::path plistPath = LaunchAgentPlistPath();
+    if (executable.empty() || plistPath.empty()) return false;
+    std::error_code ec;
+    if (!fs::is_regular_file(plistPath, ec) || ec) return false;
+    std::ifstream input(plistPath, std::ios::binary);
+    if (!input) return false;
+    const std::string contents{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    return contents == LaunchAgentPlistContents(executable);
+}
+
+bool ApplyAutoStart(bool enabled, std::string& error)
+{
+    error.clear();
+    const fs::path plistPath = LaunchAgentPlistPath();
+    if (plistPath.empty())
+    {
+        error = "无法获取用户主目录，未能更新登录自启动";
+        return false;
+    }
+    if (!enabled)
+    {
+        std::error_code ec;
+        fs::remove(plistPath, ec);
+        if (ec)
+        {
+            error = "无法移除 LaunchAgent 配置：" + plistPath.u8string();
+            return false;
+        }
+        return true;
+    }
+
+    const fs::path executable = CurrentExecutablePath();
+    if (executable.empty())
+    {
+        error = "无法获取程序路径，未能注册登录自启动";
+        return false;
+    }
+    if (IsAutoStartRegistered()) return true;
+
+    const fs::path launchAgents = plistPath.parent_path();
+    const fs::path logDirectory = GetUsersFolderPath() / "AutoSZUWeb" / "logs";
+    std::error_code ec;
+    fs::create_directories(launchAgents, ec);
+    if (ec)
+    {
+        error = "无法创建 LaunchAgents 目录：" + launchAgents.u8string();
+        return false;
+    }
+    fs::create_directories(logDirectory, ec);
+
+    const std::string content = LaunchAgentPlistContents(executable);
+    std::string pattern = plistPath.string() + ".tmp.XXXXXX";
+    std::vector<char> tempName(pattern.begin(), pattern.end());
+    tempName.push_back('\0');
+    const int fd = mkstemp(tempName.data());
+    if (fd < 0)
+    {
+        error = "无法创建 LaunchAgent 临时文件：" + plistPath.u8string();
+        return false;
+    }
+    bool ok = fchmod(fd, 0600) == 0 && fcntl(fd, F_SETFD, FD_CLOEXEC) == 0;
+    size_t offset = 0;
+    while (ok && offset < content.size())
+    {
+        const auto written = write(fd, content.data() + offset, content.size() - offset);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) { ok = false; break; }
+        offset += static_cast<size_t>(written);
+    }
+    if (ok) ok = fsync(fd) == 0;
+    if (close(fd) != 0) ok = false;
+    if (ok) ok = rename(tempName.data(), plistPath.c_str()) == 0;
+    if (!ok)
+    {
+        unlink(tempName.data());
+        error = "无法写入 LaunchAgent 配置：" + plistPath.u8string();
+        return false;
+    }
+    return true;
 }
 
 void SetAutoStart()
 {
-    fs::path executable = CurrentExecutablePath();
-    fs::path home = std::getenv("HOME") ? fs::u8path(std::getenv("HOME")) : fs::path{};
-    if (executable.empty() || home.empty())
-    {
-        AppUI::ShowMessage("无法获取程序路径或用户主目录，未能注册开机自启");
-        return;
-    }
-
-    fs::path launchAgents = home / "Library" / "LaunchAgents";
-    const char* launchAgentOverride = std::getenv("AUTOSZUWEB_LAUNCH_AGENT_DIR");
-    if (launchAgentOverride && *launchAgentOverride)
-        launchAgents = fs::u8path(launchAgentOverride);
-    fs::path logDirectory = GetUsersFolderPath() / "AutoSZUWeb" / "logs";
-    std::error_code error;
-    fs::create_directories(launchAgents, error);
-    fs::create_directories(logDirectory, error);
-    fs::path plistPath =
-        launchAgents / (std::string(kMacLaunchAgentLabel) + ".plist");
-    std::ofstream plist(plistPath, std::ios::trunc);
-    if (!plist)
-    {
-        AppUI::ShowMessage("无法写入 LaunchAgent 配置：" + plistPath.u8string());
-        return;
-    }
-    plist << PlatformSupport::BuildLaunchAgentPlist(
-        executable.u8string(),
-        (logDirectory / "launchd.out.log").u8string(),
-        (logDirectory / "launchd.err.log").u8string());
-    plist.close();
-    fs::permissions(plistPath,
-        fs::perms::owner_read | fs::perms::owner_write,
-        fs::perm_options::replace, error);
+    std::string error;
+    if (!ApplyAutoStart(true, error))
+        AppUI::ShowMessage(error);
 }
 
 std::vector<std::string> GetUtf8Arguments(int argc, char* argv[])
@@ -362,17 +458,18 @@ bool PrepareCliConsole()
     return true;
 }
 
+void DisableCliSystemPrompts()
+{
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    SecKeychainSetUserInteractionAllowed(false);
+#pragma clang diagnostic pop
+}
+
 void RemoveAutoStart()
 {
-    fs::path home = std::getenv("HOME") ? fs::u8path(std::getenv("HOME")) : fs::path{};
-    if (home.empty())
-        return;
-    fs::path launchAgents = home / "Library" / "LaunchAgents";
-    const char* launchAgentOverride = std::getenv("AUTOSZUWEB_LAUNCH_AGENT_DIR");
-    if (launchAgentOverride && *launchAgentOverride)
-        launchAgents = fs::u8path(launchAgentOverride);
-    std::error_code error;
-    fs::remove(launchAgents / (std::string(kMacLaunchAgentLabel) + ".plist"), error);
+    std::string ignored;
+    ApplyAutoStart(false, ignored);
 }
 
 bool StopBackgroundForUninstall(std::string& error)

@@ -1,6 +1,7 @@
 #include "auth_policy.h"
 #include "monitor_policy.h"
 #include "network_observation.h"
+#include "curl_cancel.h"
 #include "status.h"
 #include "cli.h"
 #include <iostream>
@@ -14,6 +15,13 @@ namespace
     int failures = 0;
     void Check(bool ok, const char* text)
     { std::cout << (ok ? "PASS " : "FAIL ") << text << '\n'; if (!ok) ++failures; }
+    curl_socket_t RecordTarget(void* data, curlsocktype, curl_sockaddr* address)
+    {
+        if (address->family == AF_INET)
+            *static_cast<in_addr_t*>(data) =
+                reinterpret_cast<const sockaddr_in*>(&address->addr)->sin_addr.s_addr;
+        return CURL_SOCKET_BAD; // Inspect the destination without opening a socket.
+    }
     class HttpServer
     {
         int fd = -1;
@@ -69,6 +77,19 @@ int main()
     Check(Auth::ClassifyRejection("用户密码错误") == Failure::Credentials, "wrong password recognized");
     Check(Auth::ClassifyRejection("终端数量已达上限") == Failure::AccountRestricted, "device limit recognized");
     Check(Auth::ClassifyRejection("未知返回码 12345") == Failure::Rejected, "unknown codes remain uncertain");
+    Check(Auth::ClassifyRejection("Unknow ac-type:") == Failure::UnknownAcType &&
+        Auth::ClassifyRejection("UNKNOWN AC-TYPE:") == Failure::UnknownAcType,
+        "both spellings of the SRun access-controller error are recognized");
+    retry.Fail(Failure::UnknownAcType, 100);
+    Check(retry.blocked && !retry.CanAttempt(100000) &&
+        Decide(true,false,true,false,false,retry,100000) == Action::NeedUser,
+        "one unrecognized access-controller response stops timer-based logins on this network");
+    Check(Decide(true,false,true,true,false,retry,100000) == Action::Healthy &&
+        Decide(true,true,true,false,false,retry,100000) == Action::Authenticate,
+        "external recovery is observed and explicit retries stay available");
+    retry.NetworkChanged();
+    Check(retry.CanAttempt(100) && retry.failure == Failure::None,
+        "a different network can authenticate after an access-controller rejection");
     retry.Fail(Failure::Credentials, 100);
     Check(retry.blocked && !retry.CanAttempt(100000), "bad credentials never retry on a timer");
     retry.NetworkChanged();
@@ -110,6 +131,27 @@ int main()
         "captured real dormitory response identifies portal");
     Check(!Observation::IsTeachingResponse(R"({"error":"ok"})"), "generic OK response is not SRun proof");
     Check(Observation::IsTeachingResponse(R"(_({"error":"not_online_error"}))"), "SRun offline state identifies portal");
+    {
+        Observation::Environment loopback;
+        loopback.interfaceName = "lo0";
+        Observation::EnsureCurl();
+        auto* curl = curl_easy_init();
+        auto* targets = Observation::ConfigureDirect(curl, loopback, "localhost", "127.0.0.2");
+        curl_easy_setopt(curl, CURLOPT_OPENSOCKETFUNCTION, RecordTarget);
+        in_addr_t target = 0;
+        curl_easy_setopt(curl, CURLOPT_OPENSOCKETDATA, &target);
+        bool pinned = true;
+        for (const auto* url : {"https://localhost/", "https://localhost/challenge", "https://localhost/login"})
+        {
+            target = 0;
+            curl_easy_setopt(curl, CURLOPT_URL, url);
+            Operation::Perform(curl, {});
+            pinned &= target == inet_addr("127.0.0.2");
+        }
+        Check(pinned, "all three cancellable requests keep the physical DNS destination");
+        curl_easy_cleanup(curl);
+        curl_slist_free_all(targets);
+    }
     Observation::Environment empty;
     Check(!Observation::ResolveDirect(empty,"net.szu.edu.cn",10).Ok(), "no physical interface cannot resolve via proxy fallback");
     Check(!Observation::Get("http://127.0.0.1/",&empty).Ok(), "missing physical route never falls back to proxy");

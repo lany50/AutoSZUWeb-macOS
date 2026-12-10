@@ -12,7 +12,16 @@ bool SrunLogin(const std::string& account, const std::string& password, std::str
 #ifdef AUTOSZUWEB_AUTH_TESTING
 namespace SrunTesting
 {
+    struct HttpExchange
+    {
+        CURLcode code = CURLE_OK;
+        long status = 200;
+        std::string location;
+        std::string body;
+    };
     using HttpTransport = std::function<CURLcode(const std::string&, std::string&)>;
+    using ExchangeTransport = std::function<HttpExchange(const std::string&)>;
     void SetHttpTransport(HttpTransport transport);
+    void SetExchangeTransport(ExchangeTransport transport);
 }
 #endif

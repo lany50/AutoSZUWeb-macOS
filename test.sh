@@ -10,7 +10,7 @@ OUT="$ROOT/build/tests"
 mkdir -p "$OUT"
 NETWORK=("$SRC/status.cpp" "$SRC/wake_signal.cpp" "$SRC/posix/network.cpp" "$SRC/network_observation.cpp" "$SRC/macos/environment.cpp")
 FRAMEWORKS=(-framework SystemConfiguration -framework Foundation)
-SECURITY=("$SRC/cli.cpp" "$SRC/json_store.cpp" "$SRC/user_data.cpp" "$SRC/uninstall.cpp" "$SRC/sys.cpp" "$SRC/platform_support.cpp" "$SRC/internal/credential_crypto.cpp" "$SRC/macos/sys.cpp" "$SRC/macos/file_path.cpp" "$SRC/macos/ui.mm" "$SRC/posix/single_instance.cpp")
+SECURITY=("$SRC/cli.cpp" "$SRC/json_store.cpp" "$SRC/user_data.cpp" "$SRC/uninstall.cpp" "$SRC/sys.cpp" "$SRC/platform_support.cpp" "$SRC/internal/credential_crypto.cpp" "$SRC/macos/sys.cpp" "$SRC/macos/global_cli.cpp" "$SRC/macos/file_path.cpp" "$SRC/macos/ui.mm" "$SRC/posix/single_instance.cpp")
 "$CXX" "${COMMON[@]}" "$TEST/feature_regression.cpp" "$SRC/cli.cpp" "${NETWORK[@]}" "$CURL_LIB" "${FRAMEWORKS[@]}" -o "$OUT/features"
 "$OUT/features"
 "$CXX" "${COMMON[@]}" "$TEST/auth_guard.cpp" "$SRC/web.cpp" "$SRC/status.cpp" "$SRC/wake_signal.cpp" "$CURL_LIB" -o "$OUT/auth_guard"
@@ -23,10 +23,22 @@ SECURITY=("$SRC/cli.cpp" "$SRC/json_store.cpp" "$SRC/user_data.cpp" "$SRC/uninst
 "$OUT/network_optimization"
 "$CXX" "${COMMON[@]}" "$TEST/monitor_integration.cpp" "$SRC/status.cpp" "$SRC/wake_signal.cpp" "$SRC/posix/single_instance.cpp" -o "$OUT/monitor_integration"
 "$OUT/monitor_integration"
+"$CXX" "${COMMON[@]}" "$TEST/wifi_outage_policy.cpp" -o "$OUT/wifi_outage_policy"
+"$OUT/wifi_outage_policy"
+"$CXX" "${COMMON[@]}" "$TEST/wifi_reassociate.cpp" -o "$OUT/wifi_reassociate"
+"$OUT/wifi_reassociate"
+"$CXX" "${COMMON[@]}" "$TEST/campus_hint.cpp" "$SRC/campus_hint.cpp" "$SRC/json_store.cpp" -o "$OUT/campus_hint"
+"$OUT/campus_hint"
+"$CXX" "${COMMON[@]}" -DAUTOSZUWEB_PROXY_PAUSE_TESTING "$TEST/proxy_pause.cpp" "$SRC/macos/proxy_pause.cpp" -o "$OUT/proxy_pause"
+"$OUT/proxy_pause"
+"$CXX" "${COMMON[@]}" "$TEST/proxy_auth_flow.cpp" "$SRC/verified_auth.cpp" "$SRC/campus_hint.cpp" "$SRC/json_store.cpp" "$SRC/status.cpp" "$SRC/wake_signal.cpp" "$SRC/posix/single_instance.cpp" -o "$OUT/proxy_auth_flow"
+"$OUT/proxy_auth_flow"
 "$CXX" "${COMMON[@]}" "$TEST/settings_history_power.cpp" "$SRC/settings.cpp" "$SRC/config.cpp" "$SRC/json_store.cpp" "$SRC/event_history.cpp" "$SRC/wake_signal.cpp" "$SRC/internal/credential_crypto.cpp" "$CRYPTO_LIB" -o "$OUT/settings_history_power"
 "$OUT/settings_history_power" "$ROOT/build/ui-fixture"
 "$CXX" "${COMMON[@]}" "$TEST/security_regression.cpp" "${SECURITY[@]}" "$CRYPTO_LIB" -framework Cocoa -framework Security -framework Foundation -o "$OUT/security_regression"
 "$OUT/security_regression"
+"$CXX" "${COMMON[@]}" "$TEST/cli_commands_regression.cpp" "${SECURITY[@]}" "$SRC/config.cpp" "$SRC/macos/resident.cpp" "$CRYPTO_LIB" -framework Cocoa -framework Security -framework Foundation -o "$OUT/cli_commands_regression"
+"$OUT/cli_commands_regression"
 "$CXX" "${COMMON[@]}" "$TEST/uninstall_lifecycle.cpp" "$SRC/uninstall.cpp" "$SRC/user_data.cpp" "$SRC/posix/single_instance.cpp" -o "$OUT/uninstall_lifecycle"
 "$OUT/uninstall_lifecycle"
 "$CXX" "${COMMON[@]}" "$TEST/test_main.cpp" "${SECURITY[@]}" "$SRC/config.cpp" "$SRC/runtime.cpp" "${NETWORK[@]}" "$CRYPTO_LIB" "$CURL_LIB" -framework Cocoa -framework Security "${FRAMEWORKS[@]}" -o "$OUT/AutoSZUWebTests"
@@ -34,8 +46,8 @@ SECURITY=("$SRC/cli.cpp" "$SRC/json_store.cpp" "$SRC/user_data.cpp" "$SRC/uninst
 "$CXX" "${COMMON[@]}" "$TEST/native_events.mm" "$SRC/macos/network_events.mm" "$SRC/wake_signal.cpp" -framework Cocoa -framework SystemConfiguration -o "$OUT/native_events"
 "$OUT/native_events"
 "$CXX" "${COMMON[@]}" "$TEST/ui_regression.mm" "$SRC/macos/app_windows.mm" "$SRC/macos/statusbar.mm" "$SRC/settings.cpp" "$SRC/config.cpp" "$SRC/json_store.cpp" "$SRC/event_history.cpp" "$SRC/wake_signal.cpp" "$SRC/status.cpp" -framework Cocoa -framework Foundation -o "$OUT/ui_regression"
-"$OUT/ui_regression"
+if [[ "${AUTOSZUWEB_SKIP_UI_TESTS:-0}" != 1 ]]; then "$OUT/ui_regression"; fi
 "$CXX" "${COMMON[@]}" "$TEST/notification_regression.mm" -framework Foundation -framework UserNotifications -o "$OUT/notification_regression"
 "$OUT/notification_regression"
 "$CXX" "${COMMON[@]}" "$TEST/mac_ui_test.mm" "$SRC/macos/ui.mm" -framework Cocoa -o "$OUT/mac_ui_test"
-"$OUT/mac_ui_test"
+if [[ "${AUTOSZUWEB_SKIP_UI_TESTS:-0}" != 1 ]]; then "$OUT/mac_ui_test"; fi

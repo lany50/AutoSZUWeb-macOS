@@ -9,4 +9,8 @@ namespace StatusBar
 
     // 进入 NSApplication 事件循环（阻塞）。
     void Run();
+
+    // 嵌入宿主 App 时使用：保留 NSApplication 事件循环，但不创建状态栏图标、
+    // 不出现 Dock 图标与顶部菜单。阻塞。
+    void RunEmbedded();
 }

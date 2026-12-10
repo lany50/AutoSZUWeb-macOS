@@ -46,6 +46,7 @@ fs::path GetUsersFolderPath() { return root; }
 fs::path GetDesktopPath() { return root / "desktop"; }
 fs::path GetConfigPath() { return root / "AutoSZUWeb" / "setting.json"; }
 void RemoveAutoStart() { launchRemoved = true; }
+void RemoveGlobalCli() {}
 bool StopBackgroundForUninstall(std::string&)
 {
     stopCalled = true;

@@ -1,0 +1,52 @@
+#pragma once
+
+#include "auth_policy.h"
+#include "campus_hint.h"
+#include "wake_signal.h"
+
+namespace Auth
+{
+    struct Verified
+    {
+        Auth::Result auth;
+        Observation::InternetResult current;
+        Observation::InternetResult direct;
+        bool pauseAttempted = false;
+        bool restoreFailed = false;
+        bool sessionUncertain = false;
+        bool dormitoryVerificationPending = false;
+        bool Recovered() const
+        {
+            return current.state == Observation::Internet::Online && !dormitoryVerificationPending;
+        }
+        // A submitted login can be acknowledged before connectivity recovers. When
+        // no login was submitted, a portal session alone is not a successful retry.
+        bool CommandSucceeded() const
+        {
+            return !restoreFailed && auth.failure == Failure::None &&
+                (auth.ok || (auth.alreadyOnline && Recovered()));
+        }
+    };
+
+    // During a requested QX switch only its route changes are expected. Keep the original
+    // physical-network, wake and settings checks alive, then start a fresh generation.
+    struct Route
+    {
+        uint64_t control = WakeSignal::ControlGeneration();
+        uint64_t generation = WakeSignal::Generation();
+        Observation::Environment env = Observation::ReadEnvironment();
+        Operation::Cancelled settingsChanged;
+
+        bool Interrupted() const;
+        bool Cancelled() const;
+        bool Stale() const;
+#ifdef __APPLE__
+        bool AwaitRoute(const Observation::Environment& original, bool tunnel);
+#endif
+    };
+
+    Observation::InternetResult Probe(const Operation::Cancelled& cancelled, const Observation::Environment& env);
+    Verified RunVerifiedAuth(const std::string& account, const std::string& password,
+        const Observation::Campus& context, bool manual, Route& route, Observation::CampusHint& hint,
+        bool allowPause, bool investigate = false);
+}

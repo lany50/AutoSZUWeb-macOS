@@ -50,6 +50,8 @@ namespace JsonStore
         if (directory.empty() || !SecureDirectory(directory, error)) return false;
         for (const auto& name : {configPath.filename().string(), configPath.filename().string() + ".lock",
                 std::string("credential.key"), std::string("events.json"), std::string("events.json.lock"),
+                std::string("cli-path.json"), std::string("cli-path.json.lock"),
+                std::string("campus-hint.json"), std::string("campus-hint.json.lock"),
                 std::string("AutoSZUWeb.instance.lock"), std::string("authentication.lock")})
             if (!SecureExistingFile(directory / name, error)) return false;
         return true;

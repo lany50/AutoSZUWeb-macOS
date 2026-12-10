@@ -91,6 +91,9 @@ namespace Uninstall
         }
 #endif
         RemoveAutoStart();
+#ifdef __APPLE__
+        RemoveGlobalCli();
+#endif
 
         std::vector<fs::path> leftovers;
         RemoveSharedData(leftovers);

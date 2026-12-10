@@ -37,6 +37,7 @@ namespace
         std::mutex mutex;
         std::condition_variable cv;
         std::string location;
+        std::string body;
 
         void Handle(int client)
         {
@@ -54,9 +55,10 @@ namespace
             if (!stopping)
             {
                 const int code = status.load();
-                std::string response = "HTTP/1.1 " + std::to_string(code) + " Test\r\nContent-Length: 0\r\n";
+                std::string response = "HTTP/1.1 " + std::to_string(code) + " Test\r\nContent-Length: " +
+                    std::to_string(body.size()) + "\r\n";
                 if (!location.empty()) response += "Location: " + location + "\r\n";
-                response += "Connection: close\r\n\r\n";
+                response += "Connection: close\r\n\r\n" + body;
                 send(client, response.data(), response.size(), 0);
             }
             close(client);
@@ -67,8 +69,8 @@ namespace
         std::atomic<int> status{204};
         std::string url;
 
-        Server(int delay, int responseStatus = 204, std::string redirect = {})
-            : location(std::move(redirect)), delayMs(delay), status(responseStatus)
+        Server(int delay, int responseStatus = 204, std::string redirect = {}, std::string html = {})
+            : location(std::move(redirect)), body(std::move(html)), delayMs(delay), status(responseStatus)
         {
             listener = socket(AF_INET, SOCK_STREAM, 0);
             sockaddr_in address{};
@@ -200,6 +202,66 @@ int main()
     Check(Observation::IsTeachingResponse(R"({"error":"ok","online_ip":"192.0.2.1","user_name":"synthetic"})"),
         "typed teaching session fields identify an online campus session");
     {
+        using Observation::Portal;
+        using Observation::Session;
+        using Observation::Testing::IdentifyPortal;
+        const auto response = [](std::string body) {
+            Observation::HttpResult result;
+            result.status = 200;
+            result.error = CURLE_OK;
+            result.body = std::move(body);
+            return result;
+        };
+        const auto page = response("<html><head><title>portal</title>\r\n<!--Dr.COMWebLoginID_1.htm-->"
+            "\r\n<script src=\"a41.js?version=123\"></script></head></html>");
+        const auto teaching = response(R"({"error":"not_online_error"})");
+        const auto teachingOnline = response(R"({"error":"ok","online_ip":"172.26.178.254","user_name":"synthetic"})");
+        const auto offline = response("  dr1003({\"result\":0});\r\n");
+        const auto online = response("dr1003({\"result\":1,\"NID\":\"\xC9\xEE\xDB\xDA\"})");
+        const auto teachingSelected = IdentifyPortal(false, page, offline, teaching);
+        Check(teachingSelected.portal == Portal::Teaching && teachingSelected.session == Session::Offline,
+            "teaching Wi-Fi reaching campus-intranet dorm port 80 static page must stay teaching when port 801 is unavailable");
+        const auto dormRedirectSelected = IdentifyPortal(false, page, offline, teaching, Portal::Dormitory);
+        Check(dormRedirectSelected.portal == Portal::Dormitory && dormRedirectSelected.session == Session::Offline,
+            "unavailable port 801 still selects dorm when a physical captive redirect points to 172.30.255.42");
+        const auto teachingOnlineWins = IdentifyPortal(true, page, offline, teachingOnline);
+        Check(teachingOnlineWins.portal == Portal::Teaching && teachingOnlineWins.session == Session::Online,
+            "an active SRun teaching session is not overridden by an unauthenticated dorm portal response");
+        const auto recovered = IdentifyPortal(false, page, online, teaching);
+        Check(recovered.portal == Portal::Dormitory && recovered.session == Session::Online,
+            "GB18030 display fields in an active dorm session select dorm and preserve its online result");
+        const auto missingStatus = IdentifyPortal(false, page, {}, teaching, Portal::Dormitory);
+        Check(missingStatus.portal == Portal::Dormitory && missingStatus.session == Session::Unknown,
+            "a dorm captive redirect keeps dorm selected with unknown session when chkstatus times out");
+        const auto full = response(R"(dr1003({"result":1,"uid":"synthetic","v4ip":"192.0.2.1","AC":"controller","ss4":"test"}))");
+        const auto missingPage = IdentifyPortal(false, {}, full, teaching);
+        Check(missingPage.portal == Portal::Dormitory && missingPage.session == Session::Online &&
+              IdentifyPortal(false, {}, full, {}).portal == Portal::None,
+            "a full Dr.COM session can select dorm without the page only on an independently confirmed campus");
+        Check(IdentifyPortal(true, {}, offline, {}).session == Session::Offline &&
+              IdentifyPortal(true, {}, online, {}).session == Session::Online,
+            "the original port 801 fingerprint independently corroborates both dorm session states");
+        Check(IdentifyPortal(false, page, offline, {}).portal == Portal::None &&
+              IdentifyPortal(false, {}, offline, teaching).portal == Portal::Teaching,
+            "a vendor page alone cannot establish SZU identity and generic offline JSON cannot select dorm");
+        for (const auto* body : {"dr1003({\"result\":\"0\"})", "dr1003({\"result\":false})",
+                                 "dr1003({\"result\":2})", "{\"result\":0}", "cb({\"result\":0})",
+                                 "dr1003({\"result\":0});other()", "dr1003({\"a\":{\"result\":0}})"})
+            Check(IdentifyPortal(true, page, response(body), {}).session == Session::Unknown,
+                "wrong callback, invalid type, or unrelated field keeps a verified dorm session unknown");
+        auto failed = offline;
+        failed.status = 503;
+        Check(IdentifyPortal(true, page, failed, teaching).session == Session::Unknown,
+            "HTTP errors carrying valid-looking JSON cannot authorize dorm login");
+        failed = offline;
+        failed.error = CURLE_PARTIAL_FILE;
+        Check(IdentifyPortal(true, page, failed, {}).session == Session::Unknown,
+            "a partial dorm status response cannot report a session");
+        Check(IdentifyPortal(false, response("<html><!--Dr.COMWebLoginID_0.htm--></html>"),
+                offline, teaching).portal == Portal::Teaching,
+            "a generic page containing a template-name substring is not the dormitory homepage");
+    }
+    {
         Observation::Environment before;
         before.interfaceName = "en0";
         before.localIp = "192.0.2.2";
@@ -218,6 +280,60 @@ int main()
         context.env = after;
         Observation::CheckInternet(nullptr, 1000, false, &context);
         Check(other.requests > earlier, "network changes invalidate default-route endpoint preference");
+        auto linkLocal = before;
+        linkLocal.localIp.clear();
+        linkLocal.linkLocalOnly = true;
+        auto offlineEmpty = before;
+        offlineEmpty.localIp.clear();
+        Check(linkLocal.Key() != offlineEmpty.Key(), "DHCP pending link-local state is distinct from an inactive interface");
+    }
+    {
+        Check(Observation::ExtractAcId("https://net.szu.edu.cn/srun_portal_pc?ac_id=12&theme=szu") == "12" &&
+            Observation::ExtractAcId("url=https%3A%2F%2Fnet.szu.edu.cn%2Fsrun_portal_pc%3Fac_id%3D17%26ip%3D1") == "17" &&
+            Observation::ExtractAcId("https://net.szu.edu.cn/index_9.html?wlanuserip=172.26.1.2") == "9" &&
+            Observation::ExtractAcId("<script>var ac_id = \"21\";</script>") == "21" &&
+            Observation::ExtractAcId(R"({"acid": 15})") == "15",
+            "SRun ac_id is extracted from query params, URL-encoded redirects, index_N.html paths, and JS config");
+        Check(Observation::ExtractAcId("mac_id=99&myindex_8.html&ac_id=0&ac_id=1234567").empty(),
+            "substring false positives and out-of-range ac_id values are rejected");
+    }
+    {
+        Observation::Environment physical;
+        physical.interfaceName = "lo0";
+        physical.localIp = "127.0.0.1";
+        Observation::Campus teachingCampus;
+        teachingCampus.portal = Observation::Portal::Teaching;
+        teachingCampus.env = physical;
+
+        Server teaching302(0, 302, "https://net.szu.edu.cn/index_12.html?wlanuserip=172.26.1.2");
+        Observation::Testing::SetProbeUrls({teaching302.url});
+        auto result = Observation::CheckInternet(&physical, 500, false, &teachingCampus);
+        Check(result.state == Internet::Captive && result.campusIntercept && result.acId == "12",
+            "physical 302 redirect to net.szu.edu.cn/index_N.html authorizes teaching login and captures ac_id");
+
+        Server teachingHtml200(0, 200, {},
+            R"(<html><head><meta http-equiv="refresh" content="0;url=https://net.szu.edu.cn/srun_portal_pc?ac_id=15&theme=szu"></head></html>)");
+        Observation::Testing::SetProbeUrls({teachingHtml200.url});
+        result = Observation::CheckInternet(&physical, 500, false, &teachingCampus);
+        Check(result.state == Internet::Captive && result.campusIntercept && result.acId == "15",
+            "physical HTTP 200 meta-refresh stub to net.szu.edu.cn is recognized and captures ac_id");
+
+        Observation::Campus dormCampus;
+        dormCampus.portal = Observation::Portal::Dormitory;
+        dormCampus.env = physical;
+        Server dormJs200(0, 200, {},
+            R"(<html><script>top.self.location.href='http://172.30.255.42/a79.htm';</script></html>)");
+        Observation::Testing::SetProbeUrls({dormJs200.url});
+        result = Observation::CheckInternet(&physical, 500, false, &dormCampus);
+        Check(result.state == Internet::Captive && result.campusIntercept,
+            "physical HTTP 200 JS redirect to 172.30.255.42 is recognized as a dorm intercept");
+
+        Server spoofHtml200(0, 200, {},
+            R"(<html><script>window.location.href='https://net.szu.edu.cn.example.invalid/index_12.html';</script></html>)");
+        Observation::Testing::SetProbeUrls({spoofHtml200.url});
+        result = Observation::CheckInternet(&physical, 500, false, &teachingCampus);
+        Check(!result.campusIntercept && result.acId.empty(),
+            "spoofed domain in HTTP 200 JS redirect never counts as a campus intercept");
     }
     std::cout << "Failures: " << failures << '\n';
     return failures ? 1 : 0;

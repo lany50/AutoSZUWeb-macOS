@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(AutoSZUWeb VERSION 1.7.0 LANGUAGES CXX)
+project(AutoSZUWeb VERSION 1.7.7 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -24,6 +24,8 @@ set(AUTOSZUWEB_CORE_SOURCES
 
 set(AUTOSZUWEB_APP_SOURCES
     src/AutoSZUWeb.cpp
+    src/verified_auth.cpp
+    src/campus_hint.cpp
     src/web.cpp
     src/srun.cpp
 )
@@ -66,6 +68,8 @@ elseif(APPLE)
         src/macos/environment.cpp
         src/macos/ui.mm
         src/macos/sys.cpp
+        src/macos/global_cli.cpp
+        src/macos/resident.cpp
         src/macos/file_path.cpp
         src/posix/network.cpp
         src/posix/single_instance.cpp)
@@ -104,8 +108,8 @@ if(WIN32 OR APPLE)
     endif()
 
     if(APPLE)
-        list(APPEND AUTOSZUWEB_APP_SOURCES src/macos/statusbar.mm
-            src/macos/netstats.mm src/macos/notify.mm src/macos/network_events.mm src/macos/app_windows.mm)
+        list(APPEND AUTOSZUWEB_APP_SOURCES src/commands.cpp src/macos/statusbar.mm src/macos/proxy_tunnel.cpp src/macos/proxy_pause.cpp
+            src/macos/netstats.mm src/macos/notify.mm src/macos/network_events.mm src/macos/app_windows.mm src/macos/wifi_recovery.mm src/macos/runtime_status.cpp)
         add_executable(AutoSZUWeb MACOSX_BUNDLE ${AUTOSZUWEB_APP_SOURCES})
         set(SZU_ICON_ASSETS res/szu/AppIcon.icns res/szu/SZUEmblem.pdf)
         target_sources(AutoSZUWeb PRIVATE ${SZU_ICON_ASSETS})
@@ -135,7 +139,7 @@ if(WIN32 OR APPLE)
         find_package(nlohmann_json CONFIG REQUIRED)
         target_link_libraries(AutoSZUWeb PRIVATE
             CURL::libcurl OpenSSL::SSL OpenSSL::Crypto nlohmann_json::nlohmann_json
-            "-framework Cocoa" "-framework Security" "-framework UserNotifications"
+            "-framework Cocoa" "-framework Security" "-framework UserNotifications" "-framework CoreWLAN"
         )
         configure_file(
             ${CMAKE_CURRENT_SOURCE_DIR}/Info.plist.in

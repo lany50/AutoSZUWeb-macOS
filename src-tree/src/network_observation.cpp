@@ -4,6 +4,7 @@
 #include "app_version.h"
 
 #include <nlohmann/json.hpp>
+#include <CoreFoundation/CoreFoundation.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -16,6 +17,7 @@
 #include <mutex>
 #include <numeric>
 #include <sstream>
+#include <string_view>
 #include <thread>
 
 #include <arpa/inet.h>
@@ -287,14 +289,13 @@ namespace Observation
         curl_easy_setopt(curl, CURLOPT_NOPROXY, "*");
         curl_easy_setopt(curl, CURLOPT_INTERFACE, ("if!" + env.interfaceName).c_str());
         curl_easy_setopt(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
-        curl_slist* resolves = nullptr;
-        if (!host.empty() && !ip.empty())
-        {
-            resolves = curl_slist_append(resolves, (host + ":443:" + ip).c_str());
-            resolves = curl_slist_append(resolves, (host + ":80:" + ip).c_str());
-            curl_easy_setopt(curl, CURLOPT_RESOLVE, resolves);
-        }
-        return resolves;
+        if (host.empty() || ip.empty()) return nullptr;
+        // The cancellable transfers use a fresh multi handle for each request.
+        // Pin the connection target on the easy handle, across all SRun stages.
+        // libcurl still uses the URL hostname for Host, SNI and certificate checks.
+        auto* targets = curl_slist_append(nullptr, (host + "::" + ip + ":").c_str());
+        curl_easy_setopt(curl, CURLOPT_CONNECT_TO, targets);
+        return targets;
     }
 
     HttpResult Get(const std::string& url, const Environment* direct,
@@ -311,11 +312,15 @@ namespace Observation
         if (!curl) return result;
         auto* resolves = direct ? ConfigureDirect(curl, *direct, host, ip) : nullptr;
         ConfigureRequest(curl, url, result, timeoutMs, cancelled);
+        // Session pages describe this interface now. Ask any intermediary to revalidate.
+        auto* headers = curl_slist_append(nullptr, "Cache-Control: no-cache");
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
         const auto start = Milliseconds();
         result.error = Perform(curl, timeoutMs, cancelled);
         result.elapsedMs = static_cast<int>(Milliseconds() - start);
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &result.status);
         curl_easy_cleanup(curl);
+        curl_slist_free_all(headers);
         curl_slist_free_all(resolves);
         return result;
     }
@@ -329,6 +334,81 @@ namespace Observation
         return data.contains("result") && data.contains("ret_code") &&
             message != data.end() && message->is_string() &&
             message->get<std::string>().find("无法获取用户认证账号") != std::string::npos;
+    }
+    namespace
+    {
+        std::string_view TrimPageSpace(std::string_view text)
+        {
+            constexpr auto whitespace = " \r\n\t";
+            const auto start = text.find_first_not_of(whitespace);
+            if (start == text.npos) return {};
+            return text.substr(start, text.find_last_not_of(whitespace) - start + 1);
+        }
+        bool DormitoryPage(const HttpResult& response)
+        {
+            if (!response.Ok() || response.status != 200) return false;
+            // This template identifies the vendor UI. Its page number is not a session check.
+            std::string_view page(response.body);
+            const auto head = page.find("<head>");
+            const auto title = page.find("</title>", head);
+            const auto endHead = page.find("</head>", head);
+            if (title == page.npos || endHead == page.npos || title >= endHead) return false;
+            const auto afterTitle = TrimPageSpace(page.substr(title + 8, endHead - title - 8));
+            constexpr std::string_view login = "<!--Dr.COMWebLoginID_0.htm-->";
+            constexpr std::string_view logout = "<!--Dr.COMWebLoginID_1.htm-->";
+            if (afterTitle.substr(0, login.size()) != login && afterTitle.substr(0, logout.size()) != logout)
+                return false;
+            return afterTitle.find(R"(<script src="a41.js?version=)") != page.npos ||
+                afterTitle.find(R"(<script src="a41.js">)") != page.npos;
+        }
+        nlohmann::json DormitoryJson(std::string_view bytes)
+        {
+            auto json = nlohmann::json::parse(bytes, nullptr, false);
+            if (!json.is_discarded()) return json;
+            // Some display fields in the real JSONP use GBK. Decode the complete payload
+            // before parsing: GB18030 multibyte characters can include an ASCII backslash.
+            auto decoded = CFStringCreateWithBytes(nullptr, reinterpret_cast<const UInt8*>(bytes.data()),
+                bytes.size(), kCFStringEncodingGB_18030_2000, false);
+            if (!decoded) return {};
+            const auto length = CFStringGetLength(decoded);
+            std::string utf8(CFStringGetMaximumSizeForEncoding(length, kCFStringEncodingUTF8), '\0');
+            CFIndex written = 0;
+            const auto converted = CFStringGetBytes(decoded, CFRangeMake(0, length), kCFStringEncodingUTF8,
+                0, false, reinterpret_cast<UInt8*>(utf8.data()), utf8.size(), &written);
+            CFRelease(decoded);
+            if (converted != length) return {};
+            utf8.resize(written);
+            return nlohmann::json::parse(utf8, nullptr, false);
+        }
+        struct DormitoryStatus
+        {
+            Session session = Session::Unknown;
+            bool hasDrcomFields = false;
+        };
+        DormitoryStatus ReadDormitoryStatus(const HttpResult& response)
+        {
+            if (!response.Ok() || response.status != 200) return {};
+            auto body = TrimPageSpace(response.body);
+            constexpr std::string_view callback = "dr1003(";
+            if (body.substr(0, callback.size()) != callback) return {};
+            body.remove_prefix(callback.size());
+            if (!body.empty() && body.back() == ';') body.remove_suffix(1);
+            if (body.empty() || body.back() != ')') return {};
+            body.remove_suffix(1);
+            const auto json = DormitoryJson(body);
+            if (!json.is_object()) return {};
+            const auto result = json.find("result");
+            if (result == json.end() || !result->is_number_integer() || (*result != 0 && *result != 1)) return {};
+            // The short offline reply needs a second dormitory fingerprint. A full
+            // chkstatus response carries these Dr.COM session/controller fields itself.
+            for (const auto* name : {"uid", "v4ip", "AC", "ss4"})
+            {
+                const auto field = json.find(name);
+                if (field == json.end() || !field->is_string())
+                    return {*result == 1 ? Session::Online : Session::Offline, false};
+            }
+            return {*result == 1 ? Session::Online : Session::Offline, true};
+        }
     }
     bool IsTeachingResponse(const std::string& body)
     {
@@ -352,48 +432,6 @@ namespace Observation
         }
         return "其他或未确认网络";
     }
-    Campus DetectCampus(const Environment& env, const Operation::Cancelled& cancelled)
-    {
-        Campus context; context.env = env;
-        if (IsCancelled(cancelled)) { context.evidence = "网络识别已取消"; return context; }
-        if (env.localIp.empty()) { context.evidence = "物理网卡没有 IPv4 地址"; return context; }
-        auto dorm = std::async(std::launch::async, [&] {
-            return Get("http://172.30.255.42:801/eportal/portal/login", &env, {}, {}, 1500, cancelled);
-        });
-        auto teaching = std::async(std::launch::async, [&] {
-            const auto dns = ResolveDirect(env, "net.szu.edu.cn", 900, cancelled);
-            in_addr address{};
-            const auto value = inet_pton(AF_INET, dns.ip.c_str(), &address) == 1
-                ? ntohl(address.s_addr) : 0;
-            // A public portal reachable from home is not proof of being on campus.
-            const bool campusLocal = (value >> 24) == 10 || (value >> 20) == 0xac1;
-            return std::make_pair(dns, dns.Ok() && campusLocal ? Get(
-                "https://net.szu.edu.cn/cgi-bin/rad_user_info?callback=_", &env,
-                "net.szu.edu.cn", dns.ip, 1800, cancelled) : HttpResult{});
-        });
-        const auto dormResult = dorm.get();
-        const auto teachingResult = teaching.get();
-        if (IsCancelled(cancelled)) { context.evidence = "网络识别已取消"; return context; }
-        if (dormResult.Ok() && dormResult.status == 200 && IsDormitoryResponse(dormResult.body))
-        {
-            context.portal = Portal::Dormitory;
-            context.serverIp = "172.30.255.42";
-            context.evidence = "物理网络上的宿舍门户返回了可识别的认证响应（未提交账号）";
-        }
-        else if (teachingResult.second.Ok() && teachingResult.second.status == 200 &&
-                 IsTeachingResponse(teachingResult.second.body))
-        {
-            context.portal = Portal::Teaching;
-            const auto status = Jsonp(teachingResult.second.body);
-            context.session = status.value("error", "") == "ok" ? Session::Online : Session::Offline;
-            context.serverIp = teachingResult.first.ip;
-            context.evidence = "物理网络上的深大教学门户返回了可识别的在线状态响应";
-        }
-        else
-            context.evidence = "未通过物理网络确认深大认证门户；不会提交账号密码";
-        return context;
-    }
-
     namespace
     {
         std::string UrlHost(std::string url)
@@ -417,14 +455,30 @@ namespace Observation
                 [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
             return value;
         }
-        bool CampusRedirect(const HttpResult& http, const Environment* direct, const Campus* campus)
+        Portal PortalFromRedirectUrl(const std::string& redirectUrl)
+        {
+            if (redirectUrl.empty()) return Portal::None;
+            const auto host = UrlHost(redirectUrl);
+            if (host == "172.30.255.42") return Portal::Dormitory;
+            if (host == "net.szu.edu.cn") return Portal::Teaching;
+            return Portal::None;
+        }
+        bool CampusRedirect(const HttpResult& http, const Environment* direct, const Campus* campus,
+                            std::string& matchedRedirect, std::string& matchedAcId)
         {
             if (!direct || !campus || !campus->Confirmed() || direct->Key() != campus->env.Key())
                 return false;
-            if (http.status != 511 && (http.status < 300 || http.status >= 400)) return false;
-            const auto host = UrlHost(http.location);
-            return campus->portal == Portal::Dormitory ? host == "172.30.255.42"
-                : host == "net.szu.edu.cn";
+            const auto redirectUrl = ExtractCaptiveRedirectUrl(http);
+            if (PortalFromRedirectUrl(redirectUrl) != campus->portal)
+                return false;
+            matchedRedirect = redirectUrl;
+            if (campus->portal == Portal::Teaching)
+            {
+                matchedAcId = ExtractAcId(redirectUrl);
+                if (matchedAcId.empty() && http.status == 200)
+                    matchedAcId = ExtractAcId(http.body);
+            }
+            return true;
         }
         struct ProbeRequest
         {
@@ -443,10 +497,14 @@ namespace Observation
         {
             InternetResult value;
             int winner = -1;
+            Portal redirectedPortal = Portal::None;
+            std::string rawRedirectUrl;
+            std::string rawAcId;
         };
         BatchResult ProbeBatch(const std::vector<std::string>& urls, const std::vector<int>& indices,
                                const Environment* direct, long long deadline, bool collectAll,
-                               const Campus* campus, const Operation::Cancelled& cancelled)
+                               const Campus* campus, const Operation::Cancelled& cancelled,
+                               bool stopOnCaptivePortal = false)
         {
             BatchResult result;
             if (!EnsureCurl() || indices.empty() || IsCancelled(cancelled)) return result;
@@ -504,17 +562,51 @@ namespace Observation
                         if (result.winner < 0) result.winner = request->index;
                         result.value.state = Internet::Online;
                         result.value.campusIntercept = false;
+                        result.value.acId.clear();
+                        result.value.redirectUrl.clear();
                         if (result.value.latencyMs < 0 || http.elapsedMs < result.value.latencyMs)
                             result.value.latencyMs = http.elapsedMs;
                         if (!collectAll) { done = true; break; }
                     }
-                    else if (result.value.state != Internet::Online &&
-                        (http.status == 511 || (http.status >= 300 && http.status < 400) ||
-                         (http.status == 200 && (http.body.find("eportal") != std::string::npos ||
-                                                http.body.find("srun_portal") != std::string::npos))))
+                    else if (result.value.state != Internet::Online)
                     {
-                        result.value.state = Internet::Captive;
-                        result.value.campusIntercept |= CampusRedirect(http, direct, campus);
+                        const auto extractedUrl = ExtractCaptiveRedirectUrl(http);
+                        const bool looksCaptive = http.status == 511 ||
+                            (http.status >= 300 && http.status < 400) ||
+                            !extractedUrl.empty() ||
+                            (http.status == 200 && (http.body.find("eportal") != std::string::npos ||
+                                                    http.body.find("srun_portal") != std::string::npos));
+                        if (looksCaptive)
+                        {
+                            result.value.state = Internet::Captive;
+                            if (direct && result.redirectedPortal == Portal::None)
+                            {
+                                const auto portal = PortalFromRedirectUrl(extractedUrl);
+                                if (portal != Portal::None)
+                                {
+                                    result.redirectedPortal = portal;
+                                    result.rawRedirectUrl = extractedUrl;
+                                    if (portal == Portal::Teaching)
+                                    {
+                                        result.rawAcId = ExtractAcId(extractedUrl);
+                                        if (result.rawAcId.empty() && http.status == 200)
+                                            result.rawAcId = ExtractAcId(http.body);
+                                    }
+                                }
+                            }
+                            std::string matchedUrl, matchedAcId;
+                            if (CampusRedirect(http, direct, campus, matchedUrl, matchedAcId))
+                            {
+                                result.value.campusIntercept = true;
+                                if (result.value.redirectUrl.empty()) result.value.redirectUrl = matchedUrl;
+                                if (result.value.acId.empty()) result.value.acId = matchedAcId;
+                            }
+                            if (stopOnCaptivePortal && result.redirectedPortal != Portal::None)
+                            {
+                                done = true;
+                                break;
+                            }
+                        }
                     }
                 }
                 if (!running || done) break;
@@ -527,7 +619,152 @@ namespace Observation
             curl_multi_cleanup(multi);
             return result;
         }
+        BatchResult ProbeCaptivePortal(const Environment& env, int timeoutMs, const Operation::Cancelled& cancelled)
+        {
+            std::vector<std::string> urls;
+            {
+                std::lock_guard<std::mutex> lock(probeMutex);
+                urls = probeUrls;
+            }
+            std::vector<int> indices(urls.size());
+            std::iota(indices.begin(), indices.end(), 0);
+            return ProbeBatch(urls, indices, &env, Milliseconds() + std::max(1, timeoutMs),
+                false, nullptr, cancelled, true);
+        }
+        Campus IdentifyCampus(const Environment& env, bool dormApi, const HttpResult& page,
+                              const HttpResult& status, const DnsResult& teachingDns, const HttpResult& teaching,
+                              Portal captivePortal = Portal::None,
+                              const std::string& captiveAcId = {},
+                              const std::string& captiveRedirect = {})
+        {
+            Campus context;
+            context.env = env;
+            const bool srun = teaching.Ok() && teaching.status == 200 && IsTeachingResponse(teaching.body);
+            const Session srunSession = srun
+                ? (Jsonp(teaching.body).value("error", "") == "ok" ? Session::Online : Session::Offline)
+                : Session::Unknown;
+            // A generic Dr.COM status on a private IP never establishes campus identity.
+            // The original login API fingerprint or the private-address SZU TLS service must confirm it.
+            const auto check = ReadDormitoryStatus(status);
+            const bool dormOnlineVerified = check.session == Session::Online &&
+                (dormApi || (srun && (DormitoryPage(page) || check.hasDrcomFields)));
+            const bool dormCaptiveVerified = captivePortal == Portal::Dormitory &&
+                (dormApi || (srun && (DormitoryPage(page) || check.hasDrcomFields || status.Ok())));
+
+            if (srun && srunSession == Session::Online && !dormOnlineVerified)
+            {
+                context.portal = Portal::Teaching;
+                context.session = Session::Online;
+                context.serverIp = teachingDns.ip;
+                context.evidence = "物理网络上的深大教学门户显示当前会话已在线";
+            }
+            else if (dormOnlineVerified)
+            {
+                context.portal = Portal::Dormitory;
+                context.serverIp = "172.30.255.42";
+                context.session = Session::Online;
+                context.evidence = "宿舍门户的只读会话查询显示已在线";
+            }
+            else if (captivePortal == Portal::Teaching && srun)
+            {
+                context.portal = Portal::Teaching;
+                context.session = srunSession;
+                context.serverIp = teachingDns.ip;
+                context.acId = captiveAcId;
+                context.redirectUrl = captiveRedirect;
+                context.evidence = "物理网络收到深大教学门户拦截并已确认门户响应";
+            }
+            else if (dormApi || dormCaptiveVerified)
+            {
+                context.portal = Portal::Dormitory;
+                context.serverIp = "172.30.255.42";
+                context.session = check.session;
+                context.redirectUrl = dormCaptiveVerified ? captiveRedirect : "";
+                switch (check.session)
+                {
+                    case Session::Online: context.evidence = "宿舍门户的只读会话查询显示已在线"; break;
+                    case Session::Offline: context.evidence = "宿舍门户的只读会话查询显示尚未认证"; break;
+                    case Session::Unknown: context.evidence = "宿舍门户已确认，会话状态未知"; break;
+                }
+            }
+            else if (srun)
+            {
+                context.portal = Portal::Teaching;
+                context.session = srunSession;
+                context.serverIp = teachingDns.ip;
+                context.acId = captiveAcId;
+                context.redirectUrl = captiveRedirect;
+                context.evidence = "物理网络上的深大教学门户返回了可识别的在线状态响应";
+            }
+            else context.evidence = "未通过物理网络确认深大认证门户；不会提交账号密码";
+            return context;
+        }
     }
+
+    Campus DetectCampus(const Environment& env, const Operation::Cancelled& cancelled)
+    {
+        Campus context; context.env = env;
+        if (IsCancelled(cancelled)) { context.evidence = "网络识别已取消"; return context; }
+        if (env.localIp.empty())
+        {
+            context.evidence = env.linkLocalOnly
+                ? "Wi-Fi 正在等待 DHCP 分配地址（当前为 169.254 自分配地址；跨楼宇漫游可重开一次 Wi-Fi 刷新租约）"
+                : "物理网卡没有 IPv4 地址";
+            return context;
+        }
+        auto teaching = std::async(std::launch::async, [&] {
+            const auto dns = ResolveDirect(env, "net.szu.edu.cn", 900, cancelled);
+            in_addr address{};
+            const auto value = inet_pton(AF_INET, dns.ip.c_str(), &address) == 1
+                ? ntohl(address.s_addr) : 0;
+            // A public portal reachable from home is not proof of being on campus.
+            const bool campusLocal = (value >> 24) == 10 || (value >> 20) == 0xac1;
+            return std::make_pair(dns, dns.Ok() && campusLocal ? Get(
+                "https://net.szu.edu.cn/cgi-bin/rad_user_info?callback=_", &env,
+                "net.szu.edu.cn", dns.ip, 1800, cancelled) : HttpResult{});
+        });
+        auto status = std::async(std::launch::async, [&] {
+            return Get("http://172.30.255.42/drcom/chkstatus?callback=dr1003", &env, {}, {}, 1500, cancelled);
+        });
+        const auto api = Get("http://172.30.255.42:801/eportal/portal/login", &env, {}, {}, 1500, cancelled);
+        const bool recognizedApi = api.Ok() && api.status == 200 && IsDormitoryResponse(api.body);
+        const auto teachingResult = teaching.get();
+        const auto dormStatus = status.get();
+        if (IsCancelled(cancelled)) { context.evidence = "网络识别已取消"; return context; }
+
+        const bool srun = teachingResult.second.Ok() && teachingResult.second.status == 200 &&
+            IsTeachingResponse(teachingResult.second.body);
+        const bool srunOnline = srun && Jsonp(teachingResult.second.body).value("error", "") == "ok";
+        const auto check = ReadDormitoryStatus(dormStatus);
+
+        HttpResult page;
+        Portal captivePortal = Portal::None;
+        std::string captiveAcId, captiveRedirect;
+        if (!recognizedApi && !srunOnline && !IsCancelled(cancelled))
+        {
+            if (check.session == Session::Online && !check.hasDrcomFields && srun)
+                page = Get("http://172.30.255.42/", &env, {}, {}, 1500, cancelled);
+            else if (check.session != Session::Online && srun)
+            {
+                const auto captive = ProbeCaptivePortal(env, 1200, cancelled);
+                captivePortal = captive.redirectedPortal;
+                captiveAcId = captive.rawAcId;
+                captiveRedirect = captive.rawRedirectUrl;
+                if (captivePortal == Portal::Dormitory && !IsCancelled(cancelled))
+                    page = Get("http://172.30.255.42/", &env, {}, {}, 1200, cancelled);
+            }
+        }
+        if (IsCancelled(cancelled)) { context.evidence = "网络识别已取消"; return context; }
+        return IdentifyCampus(env, recognizedApi, page, dormStatus, teachingResult.first, teachingResult.second,
+            captivePortal, captiveAcId, captiveRedirect);
+    }
+#ifdef AUTOSZUWEB_NETWORK_TESTING
+    Campus Testing::IdentifyPortal(bool dormApi, const HttpResult& page, const HttpResult& status,
+                                   const HttpResult& teaching, Portal captivePortal)
+    {
+        return IdentifyCampus({}, dormApi, page, status, {}, teaching, captivePortal);
+    }
+#endif
 
     InternetResult CheckInternet(const Environment* direct, int timeoutMs, bool collectAll,
                                  const Campus* campus, const Operation::Cancelled& cancelled)
@@ -562,15 +799,30 @@ namespace Observation
             auto expanded = ProbeBatch(urls, indices, direct, deadline, collectAll, campus, cancelled);
             expanded.value.dnsFailures += batch.value.dnsFailures;
             if (expanded.value.state == Internet::Unknown && batch.value.state == Internet::Captive)
-            { expanded.value.state = Internet::Captive; expanded.value.campusIntercept = batch.value.campusIntercept; }
+            {
+                expanded.value.state = Internet::Captive;
+                expanded.value.campusIntercept = batch.value.campusIntercept;
+                expanded.value.acId = batch.value.acId;
+                expanded.value.redirectUrl = batch.value.redirectUrl;
+            }
             else if (expanded.value.state == Internet::Captive)
+            {
                 expanded.value.campusIntercept |= batch.value.campusIntercept;
+                if (expanded.value.acId.empty()) expanded.value.acId = batch.value.acId;
+                if (expanded.value.redirectUrl.empty()) expanded.value.redirectUrl = batch.value.redirectUrl;
+            }
             batch = std::move(expanded);
         }
         auto& result = batch.value;
         result.cancelled = IsCancelled(cancelled);
         if (result.cancelled)
-        { result.state = Internet::Unknown; result.campusIntercept = false; result.latencyMs = -1; }
+        {
+            result.state = Internet::Unknown;
+            result.campusIntercept = false;
+            result.acId.clear();
+            result.redirectUrl.clear();
+            result.latencyMs = -1;
+        }
         if (!collectAll && !result.cancelled && batch.winner >= 0)
         {
             std::lock_guard<std::mutex> lock(probeMutex);
@@ -608,52 +860,179 @@ namespace Observation
         return "未知";
     }
 
+    namespace
+    {
+        struct DiagnosticSnapshot
+        {
+            std::string stamp;
+            Environment env;
+            InternetResult current;
+            InternetResult direct;
+            Campus campus;
+            DnsResult dns;
+            Status::Snapshot status;
+            std::string verdict;
+        };
+
+        const char* PortalCode(Portal portal)
+        {
+            switch (portal)
+            {
+                case Portal::Dormitory: return "dormitory";
+                case Portal::Teaching: return "teaching";
+                case Portal::None: return "none";
+            }
+            return "none";
+        }
+
+        const char* SessionCode(Session session)
+        {
+            switch (session)
+            {
+                case Session::Online: return "online";
+                case Session::Offline: return "offline";
+                case Session::Unknown: return "unknown";
+            }
+            return "unknown";
+        }
+
+        const char* InternetCode(Internet state)
+        {
+            switch (state)
+            {
+                case Internet::Online: return "online";
+                case Internet::Captive: return "captive";
+                case Internet::Unknown: return "unknown";
+            }
+            return "unknown";
+        }
+
+        DiagnosticSnapshot RunDiagnosticSnapshot()
+        {
+            DiagnosticSnapshot snap;
+            snap.env = ReadEnvironment();
+            auto currentJob = std::async(std::launch::async, [] { return CheckInternet(nullptr, 3000, true); });
+            auto directJob = std::async(std::launch::async, [&] { return CheckInternet(&snap.env, 3000, true); });
+            auto campusJob = std::async(std::launch::async, [&] { return DetectCampus(snap.env); });
+            auto dnsJob = std::async(std::launch::async, [&] { return ResolveDirect(snap.env, "net.szu.edu.cn"); });
+            snap.current = currentJob.get();
+            snap.direct = directJob.get();
+            snap.campus = campusJob.get();
+            snap.dns = dnsJob.get();
+            snap.status = Status::Get();
+            const auto now = std::time(nullptr);
+            std::tm local{}; localtime_r(&now, &local);
+            char stamp[40] = {}; std::strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &local);
+            snap.stamp = stamp;
+
+            if (snap.current.state == Internet::Online && snap.direct.state == Internet::Online)
+                snap.verdict = "默认路由与物理直连均可用，无需重新认证。";
+            else if (snap.direct.state == Internet::Online)
+                snap.verdict = "物理直连可用，默认路由路径异常。优先检查代理节点或分流。";
+            else if (snap.current.state == Internet::Online)
+                snap.verdict = "默认路由路径可用，物理直连未通过。需要结合代理、DNS 和网络访问策略进一步判断。";
+            else if (snap.env.localIp.empty())
+                snap.verdict = "先检查 Wi-Fi／网线和 DHCP 地址。";
+            else if (snap.direct.dnsFailures == 3)
+                snap.verdict = "物理网络 DNS 探测失败；先检查 DNS 或路由器，暂不能确定账号认证状态。";
+            else if (snap.campus.Confirmed())
+                snap.verdict = "已识别深大门户，但外网未通过。可查看最近认证结果；本次诊断没有尝试登录。";
+            else
+                snap.verdict = "未确认深大门户，自动认证应待命。可能在热点、其他 Wi-Fi，或门户／路由不可达。";
+            return snap;
+        }
+    }
+
     std::string Diagnose()
     {
-        const auto env = ReadEnvironment();
-        auto currentJob = std::async(std::launch::async, [] { return CheckInternet(nullptr, 3000, true); });
-        auto directJob = std::async(std::launch::async, [&] { return CheckInternet(&env, 3000, true); });
-        auto campusJob = std::async(std::launch::async, [&] { return DetectCampus(env); });
-        auto dnsJob = std::async(std::launch::async, [&] { return ResolveDirect(env, "net.szu.edu.cn"); });
-        const auto current = currentJob.get(), direct = directJob.get();
-        const auto campus = campusJob.get();
-        const auto dns = dnsJob.get();
-        const auto snapshot = Status::Get();
-        const auto now = std::time(nullptr);
-        std::tm local{}; localtime_r(&now, &local);
-        char stamp[40] = {}; std::strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &local);
+        const auto snap = RunDiagnosticSnapshot();
+        const auto& env = snap.env;
+        const auto& campus = snap.campus;
+        const auto& dns = snap.dns;
+        const auto& current = snap.current;
+        const auto& direct = snap.direct;
+        const auto& snapshot = snap.status;
         std::ostringstream report;
-        report << "AutoSZUWeb 网络诊断 · " << AppVersion::String << "\n" << stamp << "\n\n"
+        report << "AutoSZUWeb 网络诊断 · " << AppVersion::String << "\n" << snap.stamp << "\n\n"
             << "这是只读检查：未提交账号密码，未重置认证，未关闭代理或切换网络。\n\n"
             << "物理网络：" << (env.interfaceName.empty() ? "未连接或没有 IPv4" : env.interfaceName)
-            << " / " << MaskIp(env.localIp) << "\n"
+            << " / " << (env.linkLocalOnly ? std::string("169.254.*（等待 DHCP 分配）") : MaskIp(env.localIp)) << "\n"
             << "默认出口：" << (env.tunnelDefault ? "代理／VPN 隧道（保持原设置）" : "物理网络或系统出口") << "\n"
             << "系统 HTTP／SOCKS／PAC 代理：" << (env.systemProxyKnown
                 ? (env.systemProxyConfigured ? "已配置" : "当前关闭") : "配置状态未知") << "\n"
-            << "校园网识别：" << PortalName(campus.portal) << "\n"
+            << "校园网识别：" << PortalName(campus.portal)
+            << (campus.portal == Portal::Teaching && !campus.acId.empty() ? ("（ac_id=" + campus.acId + "）") : "") << "\n"
             << "识别依据：" << campus.evidence << "\n"
             << "校园域名 DNS（物理网络）：" << (dns.Ok() ? "解析成功" : dns.error) << "\n"
             << "默认路由路径外网：" << current.summary << "\n"
-            << "物理直连外网：" << direct.summary << "\n\n";
-        if (current.state == Internet::Online && direct.state == Internet::Online)
-            report << "判断：默认路由与物理直连均可用，无需重新认证。\n";
-        else if (direct.state == Internet::Online)
-            report << "判断：物理直连可用，默认路由路径异常。优先检查代理节点或分流。\n";
-        else if (current.state == Internet::Online)
-            report << "判断：默认路由路径可用，物理直连未通过。需要结合代理、DNS 和网络访问策略进一步判断。\n";
-        else if (env.localIp.empty())
-            report << "判断：先检查 Wi-Fi／网线和 DHCP 地址。\n";
-        else if (direct.dnsFailures == 3)
-            report << "判断：物理网络 DNS 探测失败；先检查 DNS 或路由器，暂不能确定账号认证状态。\n";
-        else if (campus.Confirmed())
-            report << "判断：已识别深大门户，但外网未通过。可查看最近认证结果；本次诊断没有尝试登录。\n";
-        else
-            report << "判断：未确认深大门户，自动认证应待命。可能在热点、其他 Wi-Fi，或门户／路由不可达。\n";
-        report << "\n最近认证：" << (snapshot.lastAuthTime.empty() ? "本次运行尚未提交认证" : snapshot.lastAuthTime)
+            << "物理直连外网：" << direct.summary << "\n\n"
+            << "判断：" << snap.verdict << "\n"
+            << "\n最近认证：" << (snapshot.lastAuthTime.empty() ? "本次运行尚未提交认证" : snapshot.lastAuthTime)
             << "\n自动重试：" << snapshot.retryText << "\n"
             << "\n覆盖范围：默认路由检查使用本进程的路由和环境代理设置。浏览器的系统 HTTP／SOCKS／PAC 路径需单独检查。\n"
             << "\n注意：外网可用不等于已验证校园账号认证；门户可达也不等于账号认证成功。\n"
             << "报告不含账号、密码、SSID、MAC、节点地址或完整本机 IP；不会自动上传。\n";
         return report.str();
+    }
+
+    std::string DiagnoseJson(const char* (*wifiReadiness)(const Campus&))
+    {
+        const auto snap = RunDiagnosticSnapshot();
+        nlohmann::json payload = {
+            {"version", AppVersion::String},
+            {"timestamp", snap.stamp},
+            {"read_only", true},
+            {"physical", {
+                {"interface", snap.env.interfaceName},
+                {"ip_masked", snap.env.linkLocalOnly ? std::string("169.254.*") : MaskIp(snap.env.localIp)},
+                {"link_local_only", snap.env.linkLocalOnly},
+                {"has_router", !snap.env.router.empty()},
+                {"dns_count", snap.env.dnsServers.size()}
+            }},
+            {"default_route", {
+                {"interface", snap.env.defaultInterface},
+                {"tunnel_default", snap.env.tunnelDefault},
+                {"system_proxy_known", snap.env.systemProxyKnown},
+                {"system_proxy_configured", snap.env.systemProxyConfigured}
+            }},
+            {"campus", {
+                {"portal", PortalCode(snap.campus.portal)},
+                {"portal_name", PortalName(snap.campus.portal)},
+                {"session", SessionCode(snap.campus.session)},
+                {"confirmed", snap.campus.Confirmed()},
+                {"ac_id", snap.campus.acId},
+                {"evidence", snap.campus.evidence}
+            }},
+            {"dns", {
+                {"host", "net.szu.edu.cn"},
+                {"ok", snap.dns.Ok()},
+                {"error", snap.dns.error}
+            }},
+            {"internet", {
+                {"default_route", {
+                    {"state", InternetCode(snap.current.state)},
+                    {"summary", snap.current.summary},
+                    {"latency_ms", snap.current.latencyMs},
+                    {"elapsed_ms", snap.current.elapsedMs},
+                    {"dns_failures", snap.current.dnsFailures}
+                }},
+                {"physical_direct", {
+                    {"state", InternetCode(snap.direct.state)},
+                    {"summary", snap.direct.summary},
+                    {"latency_ms", snap.direct.latencyMs},
+                    {"elapsed_ms", snap.direct.elapsedMs},
+                    {"dns_failures", snap.direct.dnsFailures},
+                    {"campus_intercept", snap.direct.campusIntercept}
+                }}
+            }},
+            {"verdict", snap.verdict}
+        };
+        if (wifiReadiness)
+        {
+            const std::string reason = wifiReadiness(snap.campus);
+            payload["wifi_rejoin_ready"] = reason == "ready";
+            payload["wifi_rejoin_readiness"] = reason;
+        }
+        return payload.dump();
     }
 }

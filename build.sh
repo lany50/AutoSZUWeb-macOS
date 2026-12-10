@@ -14,16 +14,19 @@ rm -f "$ROOT/build/AutoSZUWeb"
 
 echo "==> 编译"
 "$CXX" "${COMMON[@]}" -O2 \
-  "$SRC/src/AutoSZUWeb.cpp" "$SRC/src/web.cpp" "$SRC/src/srun.cpp" \
+  "$SRC/src/AutoSZUWeb.cpp" "$SRC/src/commands.cpp" "$SRC/src/verified_auth.cpp" "$SRC/src/web.cpp" "$SRC/src/srun.cpp" \
   "$SRC/src/cli.cpp" "$SRC/src/config.cpp" "$SRC/src/internal/credential_crypto.cpp" \
   "$SRC/src/platform_support.cpp" "$SRC/src/runtime.cpp" "$SRC/src/sys.cpp" \
   "$SRC/src/uninstall.cpp" "$SRC/src/user_data.cpp" "$SRC/src/status.cpp" \
-  "$SRC/src/network_observation.cpp" "$SRC/src/macos/environment.cpp" \
+  "$SRC/src/network_observation.cpp" "$SRC/src/campus_hint.cpp" "$SRC/src/macos/environment.cpp" \
+  "$SRC/src/macos/global_cli.cpp" "$SRC/src/macos/resident.cpp" \
+  "$SRC/src/macos/proxy_tunnel.cpp" "$SRC/src/macos/proxy_pause.cpp" \
   "$SRC/src/json_store.cpp" "$SRC/src/settings.cpp" "$SRC/src/event_history.cpp" "$SRC/src/wake_signal.cpp" "$SRC/src/macos/network_events.mm" \
   "$SRC/src/macos/app_windows.mm" \
   "$SRC/src/macos/ui.mm" "$SRC/src/macos/statusbar.mm" "$SRC/src/macos/netstats.mm" "$SRC/src/macos/notify.mm" "$SRC/src/macos/sys.cpp" "$SRC/src/macos/file_path.cpp" \
+  "$SRC/src/macos/runtime_status.cpp" "$SRC/src/macos/wifi_recovery.mm" \
   "$SRC/src/posix/network.cpp" "$SRC/src/posix/single_instance.cpp" \
-  -framework Cocoa -framework Security -framework Foundation -framework UserNotifications -framework SystemConfiguration \
+  -framework CoreWLAN -framework Cocoa -framework Security -framework Foundation -framework UserNotifications -framework SystemConfiguration \
   "$FW_SRC/libcurl.4.dylib" "$FW_SRC/libssl.3.dylib" "$FW_SRC/libcrypto.3.dylib" \
   -o "$ROOT/build/AutoSZUWeb" || { echo "编译失败"; exit 1; }
 [[ -x "$ROOT/build/AutoSZUWeb" ]] || { echo "编译失败"; exit 1; }

@@ -13,6 +13,16 @@ void RemoveAutoStart();
 #ifdef __APPLE__
 // Stop the verified resident process before deleting its data during uninstall.
 bool StopBackgroundForUninstall(std::string& error);
+// Check whether the LaunchAgent plist is currently registered for this executable.
+bool IsAutoStartRegistered();
+// Apply or remove the LaunchAgent plist without showing modal UI.
+bool ApplyAutoStart(bool enabled, std::string& error);
+// Return the canonical path of the current executable.
+std::filesystem::path GetExecutablePath();
+// Remove managed global CLI symlink and shell profile snippet during uninstall.
+void RemoveGlobalCli();
+// Suppress macOS Keychain GUI authorization prompts during non-interactive CLI runs.
+void DisableCliSystemPrompts();
 #endif
 
 // 删除平台凭据密钥（macOS 钥匙串条目）。Windows DPAPI 密文保存在配置文件

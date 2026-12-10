@@ -17,13 +17,21 @@
 #include "runtime.h"
 #include "single_instance.h"
 #include "status.h"
-#include "auth_attempt.h"
+#include "verified_auth.h"
+#include "campus_hint.h"
+#include "proxy_auth.h"
 #include <sys/stat.h>
 
 #include <cstdio>
 
 #ifdef __APPLE__
+#include "commands.h"
+#include "wifi_outage_policy.h"
+#include "wifi_recovery.h"
+#include "global_cli.h"
 #include "notify.h"
+#include "proxy_pause.h"
+#include "proxy_tunnel.h"
 #endif
 #include "sys.h"
 #include "uninstall.h"
@@ -31,6 +39,7 @@
 
 #ifdef __APPLE__
 #include "statusbar.h"
+#include "runtime_status.h"
 #endif
 
 #include <nlohmann/json.hpp>
@@ -50,6 +59,14 @@ namespace fs = std::filesystem;
 namespace
 {
     bool FirstBoot = true;
+
+    // 嵌入宿主 App（如深大预约助手）时由宿主设置 AUTOSZUWEB_EMBEDDED=1：
+    // 不创建菜单栏图标、不注册登录自启、不注册全局命令，只保留常驻认证循环。
+    bool EmbeddedMode()
+    {
+        const char* value = std::getenv("AUTOSZUWEB_EMBEDDED");
+        return value && std::string(value) == "1";
+    }
 
     struct FileRevision
     {
@@ -74,52 +91,6 @@ namespace
         }
     };
 
-    Observation::InternetResult Probe(const Operation::Cancelled& cancelled, const Observation::Environment& env)
-    {
-        Status::SetMonitoring(0, Status::Get().powerSaving, true);
-        Observation::Campus network;
-        network.env = env;
-        const auto result = Observation::CheckInternet(nullptr, 3000, false, &network, cancelled);
-        if (!result.cancelled && !(cancelled && cancelled())) Status::SetLatency(result.latencyMs);
-        return result;
-    }
-
-    struct VerifiedAuthentication
-    {
-        Auth::Result auth;
-        Observation::InternetResult current;
-        Observation::InternetResult direct;
-    };
-
-    VerifiedAuthentication RunVerifiedAuth(const std::string& account, const std::string& password,
-        const Observation::Campus& context, bool manual, const Operation::Cancelled& cancelled)
-    {
-        VerifiedAuthentication result;
-        Auth::Attempt attempt(GetConfigPath().parent_path());
-        if (!attempt.Acquired())
-        {
-            result.auth.failure = Auth::Failure::Busy;
-            result.auth.message = Auth::FailureName(result.auth.failure);
-            return result;
-        }
-        if (cancelled && cancelled())
-        {
-            result.auth.failure = Auth::Failure::Cancelled;
-            return result;
-        }
-        Status::SetState(Status::State::Authenticating, "正在通过已识别的校园门户认证…");
-        Status::SetRetry(manual ? "手动认证中" : "自动认证中");
-        History::Record("auth-start", manual ? "手动认证已开始" : "自动认证已开始", "正在重新确认当前深大门户");
-        result.auth = Authenticate(account, password, context, cancelled, manual);
-        if ((result.auth.ok || result.auth.alreadyOnline) && !(cancelled && cancelled()))
-        {
-            result.current = Probe(cancelled, context.env);
-            if (result.current.state != Observation::Internet::Online && !(cancelled && cancelled()))
-                result.direct = Observation::CheckInternet(&context.env, 3000, false, &context, cancelled);
-        }
-        return result;
-    }
-
     [[noreturn]] void ExitWithMessage(const std::string& message)
     {
         AppUI::ShowMessage(message, "提示");
@@ -130,17 +101,24 @@ namespace
     int RunOneShotAuth(const std::string& account, const std::string& password)
     {
         FirstBoot = false; // 抑制首启认证弹窗，改用控制台输出。
-        const auto generation = WakeSignal::Generation();
-        const auto env = Observation::ReadEnvironment();
-        const Operation::Cancelled cancelled = [&] {
-            return generation != WakeSignal::Generation() || env.Key() != Observation::ReadEnvironment().Key();
-        };
-        const auto context = Observation::DetectCampus(env, cancelled);
-        const auto result = RunVerifiedAuth(account, password, context, true, cancelled);
-        const bool accepted = result.auth.ok && !cancelled();
-        std::string message = std::string(accepted ? "认证接口已接受请求" : "认证未完成") + "；" + result.auth.message;
-        if (accepted) message += "\n默认路由外网复查：" + result.current.summary +
-            (result.current.state == Observation::Internet::Online ? "" : "\n物理直连外网复查：" + result.direct.summary);
+        Auth::Route route;
+        Observation::CampusHint hint(GetConfigPath().parent_path());
+        const Operation::Cancelled cancelled = [&] { return route.Stale(); };
+        const auto context = Observation::DetectCampus(route.env, cancelled);
+        if (!cancelled()) hint.Remember(context);
+        const auto result = Auth::RunVerifiedAuth(account, password, context, true, route, hint, route.env.tunnelDefault);
+        const bool stale = cancelled();
+        const bool accepted = !stale && result.CommandSucceeded();
+        std::string message = stale ? Auth::FailureName(Auth::Failure::Cancelled) :
+            std::string(result.auth.alreadyOnline ? (result.Recovered() ? "校园网已在线，外网复查通过" : "门户显示在线，外网复查未通过") :
+                (result.auth.ok ? "认证接口已接受请求" : "认证未完成")) + "；" + result.auth.message;
+        if (result.restoreFailed) message += "\n原 Quantumult X 连接未能确认恢复，请打开 Quantumult X 检查。";
+        if (!stale && !result.restoreFailed && (result.auth.ok || result.auth.alreadyOnline))
+        {
+            message += "\n默认路由外网复查：" + result.current.summary;
+            if (!result.direct.summary.empty()) message += "\n物理直连外网复查：" + result.direct.summary;
+            if (result.dormitoryVerificationPending) message += "\n尚未确认宿舍网连接已恢复。";
+        }
         if (PrepareCliConsole())
             std::cout << message << '\n';
         else
@@ -219,16 +197,51 @@ namespace
         return ok ? 0 : 1;
     }
 
+#ifdef __APPLE__
+    // Persist the cooldown before any link change so relaunching cannot repeat it.
+    bool ReserveWifiRecovery(const fs::path& directory, bool& cooling)
+    {
+        const auto now = static_cast<long long>(std::time(nullptr));
+        std::string error;
+        cooling = false;
+        return JsonStore::Update(directory / "wifi-recovery-clock.json", true,
+            [&](nlohmann::json& data, std::string&) {
+                if (!data.is_object()) return false;
+                if (data.contains("last_attempt")) {
+                    const auto last = data.at("last_attempt").get<long long>();
+                    if (last > now || now - last < Monitor::WifiOutage::cooldown) {
+                        cooling = true; return false;
+                    }
+                }
+                data["last_attempt"] = now;
+                return true;
+            }, error);
+    }
+#endif
+
     void RunMainLoop()
     {
         const fs::path loginPath = GetConfigPath();
         if (loginPath.empty()) ExitWithMessage("无法确定配置文件路径。");
+#ifdef __APPLE__
+        if (!EmbeddedMode())
+        {
+            std::string autoStartError;
+            ApplyAutoStart(Config::ReadAutoStartEnabled(loginPath), autoStartError);
+        }
+#else
         SetAutoStart();
+#endif
         FirstBoot = false;
         History::Record("startup", "程序已启动", std::string("版本 ") + AppVersion::String);
         Auth::RetryPolicy retry;
         Monitor::AdaptiveSchedule schedule;
         Monitor::UncertainSchedule uncertainSchedule;
+#ifdef __APPLE__
+        Monitor::WifiOutage wifiOutage;
+#endif
+        Observation::CampusHint hint(loginPath.parent_path());
+        long long nextProxyAttempt = 0;
         Settings::Preferences preferences;
         Observation::Campus context;
         std::string knownNetwork, storedAccount, storedPassword, account, password, lastFailure;
@@ -251,21 +264,29 @@ namespace
             }
             signals = WakeSignal::Wait(std::chrono::seconds(seconds));
         };
-        const auto retryText = [&] {
+        const auto retryText = [&]() -> std::string {
+            if (retry.blocked && retry.failure == Auth::Failure::UnknownAcType)
+                return "当前网络已暂停自动尝试，请从菜单打开手动认证网页";
             return retry.blocked ? std::string("已暂停自动尝试；处理账号后点“立即认证”重试")
                 : std::to_string(retry.Remaining(clock())) + " 秒后重试（" + Auth::FailureName(retry.failure) + "）";
         };
         while (true)
         {
             signals |= WakeSignal::Take();
-            const auto generation = WakeSignal::Generation();
             const FileRevision configRevision(loginPath);
-            const Operation::Cancelled cancelled = [&] {
-                return generation != WakeSignal::Generation() || !configRevision.Matches(loginPath);
-            };
+            Auth::Route route;
+            route.settingsChanged = [&] { return !configRevision.Matches(loginPath); };
+            const Operation::Cancelled cancelled = [&] { return route.Cancelled(); };
+            // A system websheet only schedules a fresh check. It does not invalidate
+            // in-flight work, reset cooldowns or authorize a login.
+            if (signals & WakeSignal::CaptivePrompt) refreshCampus = true;
             if (signals & (WakeSignal::Network | WakeSignal::Wake))
             {
                 schedule.Reset(); uncertainSchedule.Reset(); refreshCampus = true;
+#ifdef __APPLE__
+                wifiOutage.ResetSamples();
+#endif
+                hint.ForgetUnsigned();
                 if (signals & WakeSignal::Wake) History::Record("wake", "电脑已唤醒", "立即检查连接，未修改代理或网络设置");
                 else History::Record("network", "网络环境发生变化", "立即检查连接，未修改代理或网络设置");
             }
@@ -275,6 +296,9 @@ namespace
                 catch (...) { Status::CompleteDiagnostic("诊断未完成，未修改网络或代理设置。请稍后重试。"); }
             }
             const bool manual = Status::ConsumeManualAuthRequest();
+#ifdef __APPLE__
+            if (manual || (signals & WakeSignal::Settings)) wifiOutage.ResetSamples();
+#endif
             nlohmann::json data;
             if (!JsonStore::Read(loginPath, data) || !data.is_object() ||
                 !data.contains("Account") || !data["Account"].is_string() ||
@@ -313,7 +337,7 @@ namespace
             Status::SetAutoAuth(enabled);
             if (signals & WakeSignal::Settings)
                 History::Record("settings-applied", "监测设置已应用", preferences.powerSaving ? "稳定时逐步降低频率，换网与唤醒立即检查" : "每 10 秒检查，换网与唤醒立即检查");
-            const auto env = Observation::ReadEnvironment();
+            const auto& env = route.env;
             if (knownNetwork != env.Key())
             {
                 if (!knownNetwork.empty()) History::Record("network", "网络出口或配置已变化", "旧门户识别结果已作废");
@@ -325,18 +349,21 @@ namespace
                 Status::SetRetry("自动认证已关闭；仍可诊断或手动认证");
                 Status::SetState(Status::State::Paused, "自动认证已关闭"); wait(60); continue;
             }
-            const auto cycle = Monitor::Observe(enabled, manual, refreshCampus, context, retry, {
-                [&] { return Probe(cancelled, env); },
+            const Monitor::Sources probes{
+                [&] { return Auth::Probe(cancelled, env); },
                 [&] { return Observation::DetectCampus(env, cancelled); },
                 [&](const Observation::Campus& campus) {
                     return Observation::CheckInternet(&env, 3000, false, &campus, cancelled);
                 }, clock, cancelled
-            });
+            };
+            const auto cycle = Monitor::Observe(enabled, manual, refreshCampus, context, retry, probes);
             if (cycle.cancelled || env.Key() != Observation::ReadEnvironment().Key())
             {
                 refreshCampus = true;
                 continue;
             }
+            if (manual || refreshCampus || cycle.current.state != Observation::Internet::Online)
+                hint.Remember(cycle.campus);
             context = cycle.campus;
             refreshCampus = false;
             const auto& current = cycle.current;
@@ -351,31 +378,69 @@ namespace
                 History::Record("connectivity", currentOnline ? "启动检查：外网可用" : "启动检查：外网未通过",
                     "探测结果不等同于账号认证结果");
             }
-            if (!currentOnline)
+            const auto action = cycle.action;
+#ifdef __APPLE__
+            if (wifiOutage.Attempted() && action == Monitor::Action::Healthy &&
+                context.portal == Observation::Portal::Teaching && context.session == Observation::Session::Online)
+            {
+                const auto physical = probes.direct(context);
+                if (physical.cancelled || route.Stale()) { refreshCampus = true; continue; }
+                if (physical.state == Observation::Internet::Online)
+                {
+                    History::Record("wifi-verified", "教学区外网复查通过", "默认出口与物理直连均已返回 HTTP 204");
+                    wifiOutage.CampusOnline();
+                }
+                else
+                {
+                    Status::SetState(Status::State::Attention, "默认出口可用，校园 Wi-Fi 直连仍未通过");
+                    Status::SetRetry("尚未确认校园 Wi-Fi 已恢复，稍后复查");
+                    refreshCampus = true; wait(10); continue;
+                }
+            }
+            const bool rejoinDue = !manual && wifiOutage.Observe(cycle, clock());
+#endif
+            const bool connected = manual ? currentOnline : action == Monitor::Action::Healthy;
+            if (!connected)
             {
                 schedule.Reset();
-                if (sawOnline && !observedOffline) History::Record("offline", "检测到外网连接中断", "开始检查门户和当前网络路径");
+                if (sawOnline && !observedOffline)
+                    History::Record("offline", "检测到连接中断", currentOnline
+                        ? "宿舍门户显示未认证，物理直连检查未通过" : "默认出口外网检查未通过");
                 observedOffline = true;
             }
             else
             {
-                if (observedOffline) History::Record("recovered", "外网检查已恢复", "默认路径 HTTP 204 验证通过");
+                if (observedOffline) History::Record("recovered", "外网检查已恢复",
+                    std::string("默认路径 HTTP 204 验证通过；当前网络：") + Observation::PortalName(context.portal));
                 sawOnline = true; observedOffline = false; pathProblem = false;
             }
-            const auto action = cycle.action;
+            const bool allowPause = env.tunnelDefault && (manual || clock() >= nextProxyAttempt);
+            bool investigate = false;
+#ifdef __APPLE__
+            investigate = allowPause && (manual || retry.CanAttempt(clock())) &&
+                ProxyAuth::Investigate(action, manual, hint.Matches(env), context.session, current.state) &&
+                ProxyTunnel::Connected().has_value();
+#endif
             if (action == Monitor::Action::Healthy)
             {
+#ifdef __APPLE__
+                if (NativeEvents::ReportOnlineSession(context, current, direct, [&] { return route.Stale(); }))
+                    History::Record("captive-online", "已向 macOS 确认校园网已有在线会话", "物理直连 HTTP 204 复查通过");
+#endif
                 uncertainSchedule.Reset();
                 if (!retry.blocked) retry.Reset();
-                Status::SetRetry(retry.blocked ? retryText() : "外网已可用，无需重复认证");
-                Status::SetState(Status::State::Online, retry.blocked ? lastFailure :
+                const bool needsAttention = retry.blocked && retry.failure != Auth::Failure::UnknownAcType;
+                Status::SetRetry(needsAttention ? retryText() : "外网已可用，无需重复认证");
+                Status::SetState(Status::State::Online, needsAttention ? lastFailure :
                     (context.Confirmed() ? "" : "当前网络可用；校园网自动认证待命"));
                 wait(schedule.Healthy(preferences.powerSaving, preferences.stableInterval)); continue;
             }
-            if (action == Monitor::Action::Waiting)
+            if (action == Monitor::Action::Waiting && !investigate)
             {
-                Status::SetRetry("待命：未提交账号密码");
-                Status::SetState(Status::State::Waiting, context.evidence); wait(30); continue;
+                Status::SetRetry(env.linkLocalOnly ? "等待 Wi-Fi 完成 DHCP 地址分配" : "待命：未提交账号密码");
+                Status::SetState(Status::State::Waiting, context.evidence);
+                wait(env.localIp.empty() ? 5 : 30);
+                continue;
             }
             if (action == Monitor::Action::PathProblem)
             {
@@ -391,9 +456,62 @@ namespace
                 Status::SetState(retry.blocked ? Status::State::Attention : Status::State::Offline, lastFailure);
                 wait(static_cast<int>(retry.blocked ? 30 : std::max(1LL, std::min(30LL, retry.Remaining(clock()))))); continue;
             }
-            if (action == Monitor::Action::Uncertain)
+#ifdef __APPLE__
+            if (rejoinDue)
             {
-                const int delay = uncertainSchedule.Next();
+                // A CLI login can be changing routes while the resident observes.
+                // Acquire its lock and repeat every probe before touching Wi-Fi.
+                Runtime::SingleInstanceGuard lock(loginPath.parent_path() / "authentication.lock");
+                if (lock.IsPrimary() && !route.Stale())
+                {
+                    const auto fresh = Monitor::Observe(true, false, true, context, retry, probes);
+                    if (route.Stale() || !Monitor::WifiOutage::Matches(fresh))
+                    {
+                        wifiOutage.ResetSamples(); refreshCampus = true; continue;
+                    }
+                    if (!WiFiRecovery::Ready(fresh.campus))
+                    {
+                        wifiOutage.Defer(clock());
+                        History::Record("wifi-rejoin-skipped", "未能确认原校园 Wi-Fi，已保留当前连接",
+                            "仅对已识别的教学区无线网络尝试重新关联");
+                    }
+                    else if (!route.Stale())
+                    {
+                        bool cooling = false;
+                        if (!ReserveWifiRecovery(loginPath.parent_path(), cooling))
+                        {
+                            wifiOutage.Defer(clock());
+                            if (!cooling)
+                                History::Record("wifi-rejoin-skipped", "未能安全记录重连时间，已保留当前连接");
+                        }
+                        else
+                        {
+                            wifiOutage.Tried(clock());
+                            Status::SetState(Status::State::Attention, "教学门户在线，但两条外网路径持续不通");
+                            Status::SetRetry("正在尝试重新关联原校园 Wi-Fi");
+                            History::Record("wifi-rejoin-start", "教学区外网持续不通，尝试重新关联原 Wi-Fi",
+                                "已在认证锁内重新验证门户、默认出口与物理直连，未提交密码");
+                            const auto result = WiFiRecovery::Reassociate(fresh.campus, [&] { return route.Stale(); });
+                            const char* detail = result == WiFiRecovery::Result::Requested
+                                ? "系统已受理，等待重新检查门户与外网"
+                                : result == WiFiRecovery::Result::Changed ? "网络或设置已变，结束本次操作"
+                                : result == WiFiRecovery::Result::Unavailable ? "无法确认原校园 Wi-Fi，未请求重新关联"
+                                : "系统未确认重新关联，继续监测外网";
+                            History::Record("wifi-rejoin-result", "校园 Wi-Fi 重新关联检查结束", detail);
+                            Status::SetRetry(detail);
+                            refreshCampus = true; uncertainSchedule.Reset();
+                            wait(2); continue;
+                        }
+                    }
+                }
+            }
+#endif
+            if (action == Monitor::Action::Uncertain && !investigate)
+            {
+                int delay = uncertainSchedule.Next();
+#ifdef __APPLE__
+                if (wifiOutage.Watching(clock())) delay = std::min(delay, 8);
+#endif
                 const auto reason = direct.dnsFailures > 0 ? "物理网络 DNS 或外网探测未通过" :
                     (context.session == Observation::Session::Online ? "门户显示在线，外网探测未通过" : "外网检测失败，认证状态仍不明确");
                 Status::SetState(Status::State::Attention, reason);
@@ -401,10 +519,29 @@ namespace
                 if (delay == 2) History::Record("uncertain", "等待确认故障原因", reason);
                 wait(delay); continue;
             }
-            const auto verified = RunVerifiedAuth(account, password, context, manual, cancelled);
+            const auto verified = Auth::RunVerifiedAuth(account, password, context, manual, route, hint, allowPause, investigate);
             const auto& result = verified.auth;
-            if (cancelled() || result.failure == Auth::Failure::Cancelled ||
-                context.env.Key() != Observation::ReadEnvironment().Key())
+            if (verified.pauseAttempted)
+            {
+                nextProxyAttempt = clock() + 300;
+                refreshCampus = true;
+                // A restored tunnel may receive a new utun number on the same physical network.
+                // Keep the retry policy and invalidate the cached portal for the next cycle.
+                knownNetwork = route.env.Key();
+            }
+            if (verified.restoreFailed)
+            {
+                if (!route.Interrupted() && result.failure != Auth::Failure::None &&
+                    result.failure != Auth::Failure::Cancelled)
+                {
+                    retry.Fail(result.failure, clock());
+                    lastFailure = std::string(Auth::FailureName(result.failure)) + "；" + result.message;
+                }
+                Status::SetState(Status::State::Attention, "原 Quantumult X 连接未能确认恢复，请打开 Quantumult X 检查");
+                Status::SetRetry(result.ok ? "校园网接口已接受认证" : "请查看最近故障与恢复");
+                wait(30); continue;
+            }
+            if (route.Stale() || result.failure == Auth::Failure::Cancelled)
             {
                 refreshCampus = true;
                 Status::SetState(Status::State::Waiting, "网络或配置已变化，正在重新检查");
@@ -417,23 +554,36 @@ namespace
                 Status::SetRetry("等待正在进行的认证完成");
                 wait(2); continue;
             }
+#ifdef __APPLE__
+            if (NativeEvents::ReportPortalRecovery(context, verified, [&] { return route.Stale(); }))
+                History::Record("captive-online", "已向 macOS 报告校园网恢复", "物理直连 HTTP 204 复查通过");
+#endif
             if (result.alreadyOnline)
             {
-                if (verified.current.state == Observation::Internet::Online)
+                if (verified.Recovered())
                 {
                     uncertainSchedule.Reset(); retry.Reset(); sawOnline = true; observedOffline = false; pathProblem = false;
-                    Status::SetState(Status::State::Online, "已有校园会话，外网复查通过");
+                    Status::SetState(Status::State::Online, "校园网已在线，外网复查通过");
                     Status::SetRetry("连接已恢复");
                     History::Record("recovered", "已有会话的外网检查通过", "默认路由 HTTP 204 验证通过");
                     wait(schedule.Healthy(preferences.powerSaving, preferences.stableInterval));
                 }
                 else
                 {
-                    Status::SetState(Status::State::Attention, "门户显示会话在线，外网仍需检查");
-                    Status::SetRetry("可运行诊断检查 DNS 和出口路径");
+                    const bool directOnline = verified.direct.state == Observation::Internet::Online;
+                    Status::SetState(Status::State::Attention, directOnline ?
+                        "物理直连可上网，默认出口的外网复查失败" : "已检测到在线状态，外网复查仍未通过");
+                    Status::SetRetry(directOnline ? "请检查代理路径" : "可运行诊断检查 DNS 和出口路径");
                     wait(uncertainSchedule.Next());
                 }
                 continue;
+            }
+            if (verified.sessionUncertain)
+            {
+                refreshCampus = true;
+                Status::SetState(Status::State::Attention, "门户或会话状态待确认，正在等待复查");
+                Status::SetRetry("30 秒后重新识别门户");
+                wait(30); continue;
             }
             if (result.failure == Auth::Failure::NotCampus)
             {
@@ -444,7 +594,7 @@ namespace
             if (result.ok)
             {
                 History::Record("auth-accepted", "认证接口已接受请求", "仍需验证外网，暂不记为已恢复");
-                if (verified.current.state == Observation::Internet::Online)
+                if (verified.Recovered())
                 {
                     uncertainSchedule.Reset();
                     retry.Reset(); sawOnline = true; observedOffline = false; pathProblem = false;
@@ -462,13 +612,24 @@ namespace
                     History::Record("path", "认证后直连可用，当前路径异常", "已停止重复认证"); wait(30); continue;
                 }
                 retry.Fail(Auth::Failure::Transport, clock()); retry.nextAttempt = std::max(retry.nextAttempt, clock() + 60);
-                lastFailure = "认证接口已接受，但外网尚未通过；至少等待 60 秒，避免反复重登";
+                lastFailure = "认证接口已接受，连接恢复仍待确认；60 秒后再试";
                 WriteAuthLog("复查", false, "", lastFailure);
                 History::Record("verify-failed", "认证后外网复查未通过", "至少等待 60 秒，不将接口接受记为恢复");
             }
             else
             {
                 retry.Fail(result.failure, clock());
+                if (result.failure == Auth::Failure::UnknownAcType) refreshCampus = true;
+#ifdef __APPLE__
+                // If the only obstacle to a first direct check was the five-minute pause limit,
+                // schedule that check before treating the controller error as persistent.
+                if (result.failure == Auth::Failure::UnknownAcType && env.tunnelDefault &&
+                    !allowPause && ProxyTunnel::Connected())
+                {
+                    retry.blocked = false;
+                    retry.nextAttempt = nextProxyAttempt;
+                }
+#endif
                 lastFailure = std::string(Auth::FailureName(result.failure)) + "；" + result.message;
                 std::smatch match;
                 const std::regex pattern("[Ee][0-9]{4}");
@@ -484,7 +645,7 @@ namespace
             {
                 lastFailNotify = now;
                 Notify::Post(retry.blocked ? "校园网认证需要处理" : "校园网认证暂未完成",
-                    retry.blocked ? "已暂停自动尝试，可打开账号设置或查看故障记录" : "正在等待重试，可运行一键诊断", retry.blocked);
+                    retry.blocked ? retryText() : "正在等待重试，可运行一键诊断", retry.blocked);
             }
 #endif
             wait(1);
@@ -494,6 +655,19 @@ namespace
     void StartResident()
     {
 #ifdef __APPLE__
+        if (EmbeddedMode())
+        {
+            // 嵌入模式：宿主 App 负责菜单栏与登录自启，这里只跑认证循环。
+            // 状态以 runtime-status.json 形式对外发布，宿主轮询读取。
+            RuntimeStatus::StartPublisher();
+            const bool watching = NativeEvents::Start();
+            std::fprintf(stdout, "[events] native=%d\n", watching ? 1 : 0); std::fflush(stdout);
+            std::thread([] { RunMainLoop(); }).detach();
+            StatusBar::RunEmbedded();
+            return;
+        }
+
+        GlobalCli::EnsureOnStartup();
         // 主线程跑菜单栏事件循环，认证循环放后台线程。
         Notify::Setup();
         if (StatusBar::Install())
@@ -520,23 +694,42 @@ bool IsFirstBoot()
 
 int main(int argc, char* argv[])
 {
+#ifdef __APPLE__
+    if (argc == 2 && std::string(argv[1]) == ProxyPause::HelperArgument) return ProxyPause::RunHelper();
+#endif
     const Cli::Parsed parsed = Cli::Parse(GetUtf8Arguments(argc, argv));
 
     if (parsed.action == Cli::Action::Help)
     {
         if (PrepareCliConsole())
-            Cli::PrintUsage(std::cout);
+            Cli::PrintUsage(std::cout, parsed.helpTopic);
+        return 0;
+    }
+    if (parsed.action == Cli::Action::Version)
+    {
+        if (PrepareCliConsole())
+            std::cout << AppVersion::String << '\n';
+        else
+            AppUI::ShowMessage(AppVersion::String, "AutoSZUWeb 版本");
         return 0;
     }
     if (parsed.action == Cli::Action::UsageError)
     {
         if (PrepareCliConsole())
         {
+#ifdef __APPLE__
+            return Commands::ReportUsageError(parsed.json);
+#else
             std::cerr << "参数无效。\n\n";
             Cli::PrintUsage(std::cerr);
+#endif
         }
         return 2;
     }
+#ifdef __APPLE__
+    if (parsed.action == Cli::Action::Command)
+        return Commands::Run(parsed);
+#endif
     if (parsed.action == Cli::Action::Uninstall)
         return RunUninstall();
     if (parsed.action == Cli::Action::Diagnose)

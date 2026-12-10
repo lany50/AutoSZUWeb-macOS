@@ -18,4 +18,19 @@ namespace Config
             return true;
         }, error);
     }
+    bool ReadAutoStartEnabled(const std::filesystem::path& path)
+    {
+        nlohmann::json data;
+        if (!JsonStore::Read(path, data) || !data.is_object() ||
+            !data.contains("AutoStart") || !data["AutoStart"].is_boolean()) return true;
+        return data["AutoStart"].get<bool>();
+    }
+    bool WriteAutoStartEnabled(const std::filesystem::path& path, bool enabled, std::string& error)
+    {
+        return JsonStore::Update(path, false, [&](nlohmann::json& data, std::string& issue) {
+            if (!data.is_object()) { issue = "配置格式错误，无法修改"; return false; }
+            data["AutoStart"] = enabled;
+            return true;
+        }, error);
+    }
 }

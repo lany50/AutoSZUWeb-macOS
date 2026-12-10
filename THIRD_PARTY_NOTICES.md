@@ -40,3 +40,7 @@ libpsl 内置的 Public Suffix List 数据采用 Mozilla Public License 2.0。ma
 ## 图标来源
 
 深圳大学校徽素材的来源与制作记录见 `src-tree/res/szu/SOURCE.md`。校徽素材的权利归原权利人所有。
+
+## Sparkle
+
+深大助手使用 [Sparkle](https://github.com/sparkle-project/Sparkle) 2.10.1 校验并安装更新。[许可全文](assistant/Resources/Distribution/LICENSE-Sparkle.txt)随发行包提供。

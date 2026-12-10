@@ -13,4 +13,11 @@ namespace Config
     // 配置文件不存在或格式错误时返回 false 并通过 error 说明。
     bool WriteAutoAuthEnabled(const std::filesystem::path& configPath,
                               bool enabled, std::string& error);
+
+    // 读取 setting.json 的 AutoStart 字段（是否登录自启动，缺省返回 true）。
+    bool ReadAutoStartEnabled(const std::filesystem::path& configPath);
+
+    // 设置 setting.json 的 AutoStart 字段并原子写回，保留其他字段。
+    bool WriteAutoStartEnabled(const std::filesystem::path& configPath,
+                               bool enabled, std::string& error);
 }

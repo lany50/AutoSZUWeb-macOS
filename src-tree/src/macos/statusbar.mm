@@ -172,6 +172,9 @@ namespace
 - (void)resetSampling:(NSNotification*)notification;
 - (void)tick:(NSTimer*)timer;
 - (void)manualAuth:(id)sender;
+- (void)openTeachingLoginPage:(id)sender;
+- (void)openDormitoryLoginPage:(id)sender;
+- (void)openLoginPage:(NSURL*)url;
 - (void)showSettings:(id)sender;
 - (void)showHistory:(id)sender;
 - (void)diagnose:(id)sender;
@@ -220,6 +223,8 @@ namespace
     AddActionItem(_menu, @"最近故障与恢复…", self, @selector(showHistory:));
     _diagnosticItem = [AddActionItem(_menu, @"一键诊断（不改网络）", self, @selector(diagnose:)) retain];
     _manualItem = [AddActionItem(_menu, @"立即认证／恢复重试", self, @selector(manualAuth:)) retain];
+    AddActionItem(_menu, @"手动认证（教学办公区）…", self, @selector(openTeachingLoginPage:));
+    AddActionItem(_menu, @"手动认证（宿舍区）…", self, @selector(openDormitoryLoginPage:));
     _autoItem = [AddActionItem(_menu, @"自动认证", self, @selector(toggleAutoAuth:)) retain];
     _speedToggleItem = [AddActionItem(_menu, @"菜单栏显示网速",
         self, @selector(toggleSpeedDisplay:)) retain];
@@ -459,6 +464,35 @@ namespace
     [self refresh];
 }
 
+- (void)openTeachingLoginPage:(id)sender
+{
+    (void)sender;
+    [self openLoginPage:[NSURL URLWithString:@"https://net.szu.edu.cn/"]];
+}
+
+- (void)openDormitoryLoginPage:(id)sender
+{
+    (void)sender;
+    [self openLoginPage:[NSURL URLWithString:@"http://172.30.255.42/"]];
+}
+
+- (void)openLoginPage:(NSURL*)url
+{
+    if ([[NSWorkspace sharedWorkspace] openURL:url]) return;
+
+    NSAlert* alert = [[[NSAlert alloc] init] autorelease];
+    alert.messageText = @"无法打开默认浏览器";
+    alert.informativeText = [NSString stringWithFormat:@"请在浏览器中打开 %@", url.absoluteString];
+    [alert addButtonWithTitle:@"好"];
+    [alert addButtonWithTitle:@"复制网址"];
+    if ([alert runModal] == NSAlertSecondButtonReturn)
+    {
+        NSPasteboard* pasteboard = [NSPasteboard generalPasteboard];
+        [pasteboard clearContents];
+        [pasteboard setString:url.absoluteString forType:NSPasteboardTypeString];
+    }
+}
+
 - (void)showSettings:(id)sender { (void)sender; AppWindows::ShowSettings(); }
 - (void)showHistory:(id)sender { (void)sender; AppWindows::ShowHistory(); }
 
@@ -624,6 +658,19 @@ void StatusBar::Run()
     @autoreleasepool
     {
         [[NSApplication sharedApplication] run];
+    }
+}
+
+void StatusBar::RunEmbedded()
+{
+    @autoreleasepool
+    {
+        NSApplication* application = [NSApplication sharedApplication];
+        if (!application) return;
+        // Prohibited：不注册 Dock 图标、不占顶部菜单，也不会创建状态栏项。
+        [application setActivationPolicy:NSApplicationActivationPolicyProhibited];
+        [application finishLaunching];
+        [application run];
     }
 }
 

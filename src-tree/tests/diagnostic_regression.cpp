@@ -24,6 +24,18 @@ int main()
     check(!EPortal::LoginSucceeded({{"msg", "未认证成功"}}),
         "negated success text is not success");
     check(!EPortal::LoginSucceeded({}), "empty response is not success");
+    Auth::Result outcome;
+    EPortal::ReadOutcome({{"result", 0}, {"ret_code", "1"},
+                          {"msg", "invalid credentials fixture-private-response"}}, outcome);
+    check(!outcome.ok && outcome.failure == Auth::Failure::Credentials &&
+          outcome.message.find("fixture-private") == std::string::npos &&
+          outcome.message.find("[ret_code=1]") != std::string::npos,
+          "portal rejection preserves classification and numeric status, without echoing response text");
+    EPortal::ReadOutcome({{"result", "fixture-private-result"}, {"ret_code", "12345678"},
+                          {"msg", "设备数受限 fixture-private-details"}}, outcome);
+    check(outcome.failure == Auth::Failure::AccountRestricted && outcome.message.find('[') == std::string::npos &&
+          outcome.message.find("fixture-private") == std::string::npos,
+          "unrecognized and overlong portal status fields stay private");
     Status::RecordAuth(true, "test", "127.0.0.1", "");
     check(Status::Get().state == Status::State::Authenticating &&
         Status::Get().onlineSince == 0,

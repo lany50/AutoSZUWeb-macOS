@@ -1,5 +1,6 @@
 #include "monitor_cycle.h"
 #include "monitor_schedule.h"
+#include "proxy_auth.h"
 #include "auth_attempt.h"
 #include "wake_signal.h"
 #include <cstdio>
@@ -47,8 +48,15 @@ int main()
     Check(cycle().action == Monitor::Action::Uncertain,
         "online portal session with broken upstream remains uncertain");
     campus.session = Observation::Session::Offline;
-    Check(cycle().action == Monitor::Action::Authenticate,
-        "explicit offline portal session allows automatic authentication");
+    direct.campusIntercept = true;
+    direct.acId = "18";
+    direct.redirectUrl = "https://net.szu.edu.cn/index_18.html";
+    const auto withDirectAcId = cycle();
+    Check(withDirectAcId.action == Monitor::Action::Authenticate &&
+          withDirectAcId.campus.acId == "18" &&
+          withDirectAcId.campus.redirectUrl == "https://net.szu.edu.cn/index_18.html",
+        "explicit offline portal session allows automatic authentication and inherits physical captive ac_id");
+    direct = {};
     campus.portal = Observation::Portal::Dormitory;
     campus.session = Observation::Session::Unknown;
     direct.state = Observation::Internet::Captive;
@@ -67,17 +75,54 @@ int main()
         "stable online cycle skips portal and direct probes");
     Check(cycle(true, false, true).action == Monitor::Action::Healthy && portalCalls == 1,
         "network event refreshes campus evidence once");
+    campus.session = Observation::Session::Offline; direct = {}; directCalls = 0;
+    Check(cycle(true, false, true).action == Monitor::Action::Authenticate && directCalls == 1,
+        "a fresh dormitory sign-in page and failed physical check override a tunnel 204 after wake");
+    const auto cachedOffline = campus;
+    campus.session = Observation::Session::Online; portalCalls = 0; directCalls = 0;
+    Check(Monitor::Observe(true, false, false, cachedOffline, retry, sources).action ==
+            Monitor::Action::Healthy && portalCalls == 1 && directCalls == 0,
+        "a previous sign-in page gets refreshed and cannot authorize another login once the portal is online");
+    campus.session = Observation::Session::Offline; direct.state = Observation::Internet::Online;
+    Check(cycle(true, false, true).action == Monitor::Action::Healthy,
+        "a working physical path avoids a dormitory login even when the tunnel and portal disagree");
     Check(cycle(false, true).action == Monitor::Action::Authenticate,
         "explicit manual request remains available with automatic mode disabled");
     current = {}; direct = {}; campus.session = Observation::Session::Offline;
     retry.Fail(Auth::Failure::Transport, now);
     Check(cycle().action == Monitor::Action::Cooling, "injected clock observes retry cooldown");
     current.state = Observation::Internet::Online;
+    Check(cycle().action == Monitor::Action::Cooling,
+        "a working tunnel cannot reset a dormitory authentication cooldown while physical access still fails");
+    direct.state = Observation::Internet::Online;
     Check(cycle().action == Monitor::Action::Healthy,
-        "external recovery is observed during an authentication cooldown");
-    current = {};
+        "physical recovery is observed during an authentication cooldown");
+    current = {}; direct = {};
     now += 5;
     Check(cycle().action == Monitor::Action::Authenticate, "injected clock releases cooldown at deadline");
+    for (bool cooling : {false, true})
+    {
+        retry.Fail(Auth::Failure::UnknownAcType, now);
+        if (cooling) { retry.blocked = false; retry.nextAttempt = now + 300; }
+        campus.portal = Observation::Portal::Teaching;
+        Check(cycle().action == (cooling ? Monitor::Action::Cooling : Monitor::Action::NeedUser),
+            "the teaching controller error is retained while observing the teaching portal");
+        campus.portal = Observation::Portal::Dormitory;
+        Check(cycle().action == Monitor::Action::Authenticate && retry.failure == Auth::Failure::None,
+            "fresh dormitory evidence releases a teaching-specific block or scheduled retry in the same cycle");
+    }
+    retry.Fail(Auth::Failure::UnknownAcType, now);
+    campus.session = Observation::Session::Online; current.state = Observation::Internet::Online;
+    portalCalls = 0;
+    Check(cycle().action == Monitor::Action::Healthy && portalCalls == 0 && retry.blocked,
+        "a cached dormitory observation alone cannot clear the teaching controller block");
+    campus.session = Observation::Session::Offline; current = {};
+    for (auto failure : {Auth::Failure::Credentials, Auth::Failure::AccountRestricted})
+    {
+        retry.Fail(failure, now);
+        Check(cycle().action == Monitor::Action::NeedUser && retry.blocked && retry.failure == failure,
+            "account or password restrictions survive a freshly confirmed dormitory portal");
+    }
     retry.Reset(); cancelled = true;
     currentCalls = 0;
     Check(cycle().cancelled && currentCalls == 0, "settings event cancels a cycle before probing");
@@ -93,6 +138,25 @@ int main()
     WakeSignal::Notify(WakeSignal::Settings);
     WakeSignal::Take();
     Check(WakeSignal::Generation() != generation, "consuming wake events preserves cancellation generation");
+    const auto controls = WakeSignal::ControlGeneration();
+    WakeSignal::Notify(WakeSignal::Network);
+    Check(WakeSignal::ControlGeneration() == controls, "a route transition does not consume a settings or wake event");
+    WakeSignal::Notify(WakeSignal::Wake);
+    Check(WakeSignal::ControlGeneration() != controls, "a wake invalidates a pending tunnel transition");
+    using Observation::Session;
+    using Observation::Internet;
+    using Monitor::Action;
+    Check(!ProxyAuth::Investigate(Action::Waiting, false, false, Session::Unknown, Internet::Unknown) &&
+        ProxyAuth::Investigate(Action::Waiting, false, true, Session::Unknown, Internet::Unknown) &&
+        ProxyAuth::Investigate(Action::Waiting, true, false, Session::Unknown, Internet::Unknown),
+        "a hidden portal needs a campus hint or a manual request for proxy-assisted discovery");
+    Check(!ProxyAuth::Investigate(Action::Uncertain, false, true, Session::Online, Internet::Unknown) &&
+        !ProxyAuth::Investigate(Action::Healthy, false, true, Session::Unknown, Internet::Online) &&
+        !ProxyAuth::Investigate(Action::PathProblem, false, true, Session::Unknown, Internet::Unknown),
+        "healthy, already online and working direct connections do not trigger proxy-assisted discovery");
+    Check(ProxyAuth::Investigate(Action::Waiting, true, false, Session::Unknown, Internet::Online) &&
+        !ProxyAuth::Investigate(Action::Waiting, false, true, Session::Unknown, Internet::Online),
+        "a successful proxy probe does not mask an explicit manual request to reach a hidden portal");
 
     char directory[] = "/tmp/autoszu-auth-lock-XXXXXX";
     if (!mkdtemp(directory)) return 2;

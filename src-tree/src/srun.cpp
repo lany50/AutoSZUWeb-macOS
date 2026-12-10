@@ -15,12 +15,34 @@
 #include <utility>
 namespace SrunTesting
 {
-    namespace { HttpTransport transport; }
-    void SetHttpTransport(HttpTransport value) { transport = std::move(value); }
-    CURLcode Perform(const std::string& url, std::string& body)
+    namespace
     {
+        HttpTransport transport;
+        ExchangeTransport exchangeTransport;
+    }
+    void SetHttpTransport(HttpTransport value)
+    {
+        exchangeTransport = {};
+        transport = std::move(value);
+    }
+    void SetExchangeTransport(ExchangeTransport value)
+    {
+        transport = {};
+        exchangeTransport = std::move(value);
+    }
+    HttpExchange Perform(const std::string& url, std::string& body)
+    {
+        if (exchangeTransport)
+        {
+            auto out = exchangeTransport(url);
+            body = out.body;
+            return out;
+        }
         if (!transport) std::abort();
-        return transport(url, body);
+        HttpExchange out;
+        out.code = transport(url, body);
+        out.body = body;
+        return out;
     }
 }
 #endif
@@ -165,10 +187,25 @@ namespace
         return ToHex(digest, SHA_DIGEST_LENGTH);
     }
 
+    static size_t HeaderCallback(char* ptr, size_t size, size_t nmemb, void* userp)
+    {
+        const size_t bytes = size * nmemb;
+        if (!userp || bytes < 9 || bytes >= 4096) return bytes;
+        std::string line(ptr, bytes);
+        std::string prefix = Observation::Detail::Lower(std::string_view(line).substr(0, 9));
+        if (prefix == "location:")
+            *static_cast<std::string*>(userp) = std::string(Observation::Detail::TrimView(std::string_view(line).substr(9)));
+        return bytes;
+    }
+
     // Verified TLS and bounded requests share the same in-memory cookie session.
     static bool HttpGet(CURL* curl, const std::string& url, std::string& body, std::string& err,
-                         Auth::Failure& failure, const Operation::Cancelled& cancelled)
+                         Auth::Failure& failure, const Operation::Cancelled& cancelled,
+                         long* statusOut = nullptr, std::string* locationOut = nullptr)
     {
+        body.clear();
+        if (statusOut) *statusOut = 0;
+        if (locationOut) locationOut->clear();
         if (Operation::IsCancelled(cancelled))
         {
             failure = Auth::Failure::Cancelled;
@@ -180,9 +217,12 @@ namespace
             err = "curl 初始化失败";
             return false;
         }
+        std::string headerLocation;
         curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
+        curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, HeaderCallback);
+        curl_easy_setopt(curl, CURLOPT_HEADERDATA, &headerLocation);
         curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
@@ -193,7 +233,10 @@ namespace
         curl_easy_setopt(curl, CURLOPT_USERAGENT,
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36");
 #ifdef AUTOSZUWEB_AUTH_TESTING
-        CURLcode res = SrunTesting::Perform(url, body);
+        const auto exchange = SrunTesting::Perform(url, body);
+        CURLcode res = exchange.code;
+        long simulatedStatus = exchange.status;
+        headerLocation = exchange.location;
 #else
         CURLcode res = Operation::Perform(curl, cancelled);
 #endif
@@ -210,7 +253,19 @@ namespace
             return false;
         }
         long status = 0;
+#ifdef AUTOSZUWEB_AUTH_TESTING
+        status = simulatedStatus;
+#else
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+        if (headerLocation.empty())
+        {
+            char* redirect = nullptr;
+            curl_easy_getinfo(curl, CURLINFO_REDIRECT_URL, &redirect);
+            if (redirect) headerLocation = redirect;
+        }
+#endif
+        if (statusOut) *statusOut = status;
+        if (locationOut) *locationOut = headerLocation;
         if (status >= 500)
         {
             failure = Auth::Failure::Server;
@@ -247,27 +302,119 @@ namespace
         return nlohmann::json::parse(text.substr(start + 1, end - start - 1));
     }
 
-    // 从首页提取 ac_id, 失败回退 "1"
-    static std::string DiscoverAcId(CURL* curl, const Operation::Cancelled& cancelled)
+    static std::string ResolveSameHostSrunUrl(const std::string& baseUrl, std::string_view target)
     {
-        std::string body, err;
-        Auth::Failure ignored = Auth::Failure::None;
-        if (!HttpGet(curl, SRUN_BASE_URL + "/", body, err, ignored, cancelled))
-            return "1";
-        char* redirect = nullptr;
-        curl_easy_getinfo(curl, CURLINFO_REDIRECT_URL, &redirect);
-        if (redirect) body += std::string(" ") + redirect;
-        size_t pos = 0;
-        while ((pos = body.find("ac_id=", pos)) != std::string::npos)
+        const auto trimmed = Observation::Detail::TrimView(target);
+        if (trimmed.empty()) return {};
+        CURLU* parsed = curl_url();
+        if (!parsed) return {};
+        std::string resolved;
+        if (curl_url_set(parsed, CURLUPART_URL, baseUrl.c_str(), 0) == CURLUE_OK &&
+            curl_url_set(parsed, CURLUPART_URL, std::string(trimmed).c_str(), 0) == CURLUE_OK)
         {
-            pos += 6;
-            size_t start = pos;
-            while (pos < body.size() && std::isdigit((unsigned char)body[pos]))
-                ++pos;
-            if (pos > start)
-                return body.substr(start, pos - start);
+            char* scheme = nullptr;
+            char* host = nullptr;
+            char* full = nullptr;
+            curl_url_get(parsed, CURLUPART_SCHEME, &scheme, 0);
+            curl_url_get(parsed, CURLUPART_HOST, &host, 0);
+            if (scheme && host)
+            {
+                const auto lowerScheme = Observation::Detail::Lower(scheme);
+                const auto lowerHost = Observation::Detail::Lower(host);
+                if ((lowerScheme == "https" || lowerScheme == "http") &&
+                    lowerHost == "net.szu.edu.cn" &&
+                    curl_url_get(parsed, CURLUPART_URL, &full, 0) == CURLUE_OK && full)
+                    resolved = full;
+            }
+            curl_free(scheme);
+            curl_free(host);
+            curl_free(full);
         }
-        return "1";
+        curl_url_cleanup(parsed);
+        return resolved;
+    }
+
+    // 从物理拦截证据或同域多跳首页发现 ac_id；网络超时直接报告 Transport 以便快速重试。
+    static bool DiscoverAcId(CURL* curl, const Observation::Campus& context,
+                             std::string& acIdOut, bool& defaultedOut,
+                             std::string& errOut, Auth::Failure& failureOut,
+                             const Operation::Cancelled& cancelled)
+    {
+        defaultedOut = false;
+        if (!context.acId.empty())
+        {
+            acIdOut = context.acId;
+            return true;
+        }
+        if (!context.redirectUrl.empty())
+        {
+            auto extracted = Observation::ExtractAcId(context.redirectUrl);
+            if (!extracted.empty())
+            {
+                acIdOut = std::move(extracted);
+                return true;
+            }
+        }
+        std::string currentUrl = SRUN_BASE_URL + "/";
+        std::string candidateAcId;
+        bool receivedAnyResponse = false;
+        Auth::Failure lastFailure = Auth::Failure::Transport;
+        std::string lastError = "门户首页无响应";
+
+        for (int hop = 0; hop < 5 && !currentUrl.empty(); ++hop)
+        {
+            std::string body, err, location;
+            long status = 0;
+            Auth::Failure hopFailure = Auth::Failure::Protocol;
+            if (!HttpGet(curl, currentUrl, body, err, hopFailure, cancelled, &status, &location))
+            {
+                if (hopFailure == Auth::Failure::Cancelled || Operation::IsCancelled(cancelled))
+                {
+                    failureOut = Auth::Failure::Cancelled;
+                    errOut = Auth::FailureName(failureOut);
+                    return false;
+                }
+                lastFailure = hopFailure;
+                lastError = err;
+                break;
+            }
+            receivedAnyResponse = true;
+            std::string nextUrl;
+            if (status >= 300 && status < 400 && !location.empty())
+                nextUrl = ResolveSameHostSrunUrl(currentUrl, location);
+            else
+            {
+                auto fromBody = Observation::ExtractAcId(body);
+                if (!fromBody.empty())
+                {
+                    acIdOut = std::move(fromBody);
+                    return true;
+                }
+                const auto softTarget = Observation::ExtractSoftRedirectTarget(body);
+                if (!softTarget.empty())
+                    nextUrl = ResolveSameHostSrunUrl(currentUrl, softTarget);
+            }
+            if (!nextUrl.empty() && candidateAcId.empty())
+                candidateAcId = Observation::ExtractAcId(nextUrl);
+            if (nextUrl.empty() || nextUrl == currentUrl)
+                break;
+            currentUrl = std::move(nextUrl);
+        }
+
+        if (!candidateAcId.empty())
+        {
+            acIdOut = std::move(candidateAcId);
+            return true;
+        }
+        if (!receivedAnyResponse)
+        {
+            failureOut = lastFailure;
+            errOut = lastError;
+            return false;
+        }
+        acIdOut = "1";
+        defaultedOut = true;
+        return true;
     }
 
     // 判定 srun_portal 响应是否成功: error==ok / res==ok / st==1 (含布尔 true)
@@ -285,6 +432,85 @@ namespace
             if (st.is_string())
                 return st.get<std::string>() == "1";
         }
+        return false;
+    }
+
+    static bool SubmitSrunWithAcId(CURL* curl, const std::string& account,
+                                   const std::string& password, const std::string& ac_id,
+                                   std::string& message, Auth::Failure& failure,
+                                   const Operation::Cancelled& cancelled)
+    {
+        failure = Auth::Failure::Protocol;
+        std::string challenge_url = SRUN_BASE_URL + "/cgi-bin/get_challenge?callback=_&username="
+            + UrlEscape(curl, account) + "&ip=";
+        std::string body, err;
+        if (!HttpGet(curl, challenge_url, body, err, failure, cancelled))
+        {
+            message = "获取挑战失败: " + err;
+            return false;
+        }
+        nlohmann::json data = ParseJsonp(body);
+        std::string error = data.value("error", "");
+        std::string challenge = data.value("challenge", "");
+        std::string client_ip = data.value("client_ip", "");
+        if (!error.empty() && error != "ok")
+        {
+            const auto reason = data.value("error_msg", error);
+            failure = Auth::ClassifyRejection(reason);
+            message = error == "E2901" || error == "e2901" ?
+                "教学区认证服务器拒绝挑战请求 [E2901]" : "教学区认证服务器拒绝挑战请求";
+            return false;
+        }
+        if (challenge.empty() || client_ip.empty())
+        {
+            message = "认证服务器未返回 challenge 或客户端 IP";
+            return false;
+        }
+
+        // 构造加密载荷: info + chksum
+        std::string password_md5 = HmacMd5Hex(challenge, password);
+        nlohmann::ordered_json info_json = {
+            {"username", account}, {"password", password},
+            {"ip", client_ip}, {"acid", ac_id}, {"enc_ver", "srun_bx1"}
+        };
+        std::string info = "{SRBX1}" + SrunBase64(XEncode(info_json.dump(), challenge));
+        // chksum: challenge 逐段前置
+        std::string checksum_source =
+            challenge + account + challenge + password_md5 + challenge + ac_id
+            + challenge + client_ip + challenge + "200" + challenge + "1"
+            + challenge + info;
+        std::string checksum = Sha1Hex(checksum_source);
+
+        // 提交登录
+        std::string portal_url = SRUN_BASE_URL + "/cgi-bin/srun_portal"
+            + "?callback=_&action=login"
+            + "&username=" + UrlEscape(curl, account)
+            + "&password=" + UrlEscape(curl, "{MD5}" + password_md5)
+            + "&os=Windows&name=Windows&double_stack=0"
+            + "&info=" + UrlEscape(curl, info)
+            + "&chksum=" + UrlEscape(curl, checksum)
+            + "&ac_id=" + UrlEscape(curl, ac_id)
+            + "&ip=" + UrlEscape(curl, client_ip)
+            + "&n=200&type=1";
+
+        std::string portal_body, portal_err;
+        if (!HttpGet(curl, portal_url, portal_body, portal_err, failure, cancelled))
+        {
+            message = "登录请求失败: " + portal_err;
+            return false;
+        }
+        nlohmann::json resp = ParseJsonp(portal_body);
+        if (PortalSuccess(resp))
+        {
+            message = "教学 / 办公区认证成功";
+            failure = Auth::Failure::None;
+            return true;
+        }
+        const auto reason = resp.value("error_msg", resp.value("error", resp.value("res", "认证失败")));
+        failure = Auth::ClassifyRejection(reason);
+        const auto code = resp.value("error", "");
+        message = code == "E2901" || code == "e2901" ?
+            "教学区认证服务器拒绝登录 [E2901]" : "教学区认证服务器拒绝登录";
         return false;
     }
 }
@@ -309,85 +535,42 @@ bool SrunLogin(const std::string& account, const std::string& password, std::str
     message = "认证失败";
     try
     {
-        std::string ac_id = DiscoverAcId(curl, cancelled);
-
-        // 获取 challenge 与客户端 IP
-        std::string challenge_url = SRUN_BASE_URL + "/cgi-bin/get_challenge?callback=_&username="
-            + UrlEscape(curl, account) + "&ip=";
-        std::string body, err;
-        if (!HttpGet(curl, challenge_url, body, err, failure, cancelled))
+        std::string ac_id, discoverErr;
+        bool defaultedAcId = false;
+        if (!DiscoverAcId(curl, context, ac_id, defaultedAcId, discoverErr, failure, cancelled))
         {
-            message = "获取挑战失败: " + err;
+            message = failure == Auth::Failure::Cancelled
+                ? discoverErr
+                : "获取挑战失败: " + discoverErr;
         }
         else
         {
-            nlohmann::json data = ParseJsonp(body);
-            std::string error = data.value("error", "");
-            std::string challenge = data.value("challenge", "");
-            std::string client_ip = data.value("client_ip", "");
-            if (!error.empty() && error != "ok")
+            ok = SubmitSrunWithAcId(curl, account, password, ac_id, message, failure, cancelled);
+            if (!ok && failure == Auth::Failure::UnknownAcType && defaultedAcId &&
+                !Operation::IsCancelled(cancelled))
             {
-                message = data.value("error_msg", data.value("error", "获取认证挑战失败"));
-                failure = Auth::ClassifyRejection(message);
-            }
-            else if (challenge.empty() || client_ip.empty())
-            {
-                message = "认证服务器未返回 challenge 或客户端 IP";
-            }
-            else
-            {
-                // 构造加密载荷: info + chksum
-                std::string password_md5 = HmacMd5Hex(challenge, password);
-                nlohmann::ordered_json info_json = {
-                    {"username", account}, {"password", password},
-                    {"ip", client_ip}, {"acid", ac_id}, {"enc_ver", "srun_bx1"}
-                };
-                std::string info = "{SRBX1}" + SrunBase64(XEncode(info_json.dump(), challenge));
-                // chksum: challenge 逐段前置
-                std::string checksum_source =
-                    challenge + account + challenge + password_md5 + challenge + ac_id
-                    + challenge + client_ip + challenge + "200" + challenge + "1"
-                    + challenge + info;
-                std::string checksum = Sha1Hex(checksum_source);
-
-                // 提交登录
-                std::string portal_url = SRUN_BASE_URL + "/cgi-bin/srun_portal"
-                    + "?callback=_&action=login"
-                    + "&username=" + UrlEscape(curl, account)
-                    + "&password=" + UrlEscape(curl, "{MD5}" + password_md5)
-                    + "&os=Windows&name=Windows&double_stack=0"
-                    + "&info=" + UrlEscape(curl, info)
-                    + "&chksum=" + UrlEscape(curl, checksum)
-                    + "&ac_id=" + UrlEscape(curl, ac_id)
-                    + "&ip=" + UrlEscape(curl, client_ip)
-                    + "&n=200&type=1";
-
-                std::string portal_body, portal_err;
-                if (!HttpGet(curl, portal_url, portal_body, portal_err, failure, cancelled))
+                const auto direct = Observation::CheckInternet(&context.env, 1500, false, &context, cancelled);
+                if (Operation::IsCancelled(cancelled) || direct.cancelled)
                 {
-                    message = "登录请求失败: " + portal_err;
+                    failure = Auth::Failure::Cancelled;
+                    message = Auth::FailureName(failure);
                 }
-                else
+                else if (direct.campusIntercept && !direct.acId.empty() && direct.acId != ac_id)
                 {
-                    nlohmann::json resp = ParseJsonp(portal_body);
-                    ok = PortalSuccess(resp);
-                    if (ok)
-                    {
-                        message = "教学 / 办公区认证成功";
-                        failure = Auth::Failure::None;
-                    }
-                    else
-                    {
-                        message = resp.value("error_msg",
-                            resp.value("error", resp.value("res", "认证失败")));
-                        failure = Auth::ClassifyRejection(message);
-                    }
+                    ok = SubmitSrunWithAcId(curl, account, password, direct.acId, message, failure, cancelled);
                 }
+            }
+            if (ok && Operation::IsCancelled(cancelled))
+            {
+                ok = false;
+                failure = Auth::Failure::Cancelled;
+                message = Auth::FailureName(failure);
             }
         }
     }
     catch (const std::exception&)
     {
+        failure = Auth::Failure::Protocol;
         message = "教学区认证响应解析失败";
     }
 

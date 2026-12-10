@@ -1,107 +1,46 @@
-# AutoSZUWeb 1.7.0-szu
+# 深大助手 · AutoSZUWeb-macOS
 
-深圳大学校园网菜单栏认证工具，个人维护的 macOS 版本。支持 macOS 14 及以上、Apple Silicon（M1/M2/M3/M4 等 M 系列芯片）。
+深大助手在同一枚 Mac 菜单栏图标下提供校园网认证、图书馆空间预约和体育场馆预约。这个仓库保留 AutoSZUWeb 的 macOS 内核、原有提交和 1.x 发布。深大助手 2.x 是面向 Apple Silicon 的合并版。
 
-## 下载与安装
+**[下载最新版本](https://github.com/lany50/AutoSZUWeb-macOS/releases/latest)**　·　[从独立校园网工具迁移](assistant/docs/MIGRATION.md)　·　[查看所有版本](https://github.com/lany50/AutoSZUWeb-macOS/releases)
 
-前往 [最新版本下载页](https://github.com/lany50/AutoSZUWeb-macOS/releases/latest)，下载附件中的 `AutoSZUWeb-1.7.0-szu-macOS-arm64.dmg`。
+## 安装
 
-1. 打开 DMG，将 `AutoSZUWeb.app` 拖到「应用程序」。
-2. 从「应用程序」启动 AutoSZUWeb，点击屏幕顶部菜单栏的深大校徽。
-3. 打开「账号与监测设置」，填写自己的校园网账号和密码，保存设置。
-4. 连接校园网后，可点击「立即认证／恢复重试」检查认证结果。启动后会注册登录自启。
+需要 Apple Silicon（M 系列）和 macOS 14 或更新版本。首次安装请下载 `SZUAssistant-版本号-macOS-arm64.dmg`，打开后将应用拖到「应用程序」，再从那里启动。仓库的 Source code 压缩包供开发者使用。
 
-当前安装包使用本地签名，尚未进行 Apple 公证。首次启动如提示无法验证开发者，尝试打开一次后，进入「系统设置 → 隐私与安全性」，在对应提示处点击「仍要打开」，再确认打开。
+当前发布使用本地 ad-hoc 代码签名，没有 Apple Developer ID 签名，也未经 Apple 公证，首次打开可能被系统拦截。请从本仓库下载。可在下载目录执行 `shasum -a 256 SZUAssistant-*-macOS-arm64.dmg`，对照同一 Release 附带的 SHA256SUMS。确认来源与校验值后，若仍需系统批准，可在「系统设置 → 隐私与安全性」只对这个应用选择「仍要打开」。更新包和更新清单另有独立的 Ed25519 签名，由客户端自动校验。
 
-本次发行面向 Apple Silicon Mac、macOS 14 及以上。Intel Mac 和 Windows 的运行情况尚未验证。
+第一次从独立版迁移需要手动安装。未迁移前，助手不会强行停止正在管理校园网的旧版，也不会删除其账号和设置。需要回退时可继续使用原来的 [1.x 安装包](https://github.com/lany50/AutoSZUWeb-macOS/releases/tag/v1.7.0-szu)。
 
 ## 日常使用
 
-点击菜单栏深大校徽查看连接状态、自动认证开关、最近检查时间、最近认证尝试和下次检查时间。
+- **校园网**可看认证状态、启动本人配置的认证、主动诊断。新用户保存账号后再启用；同时运行旧校园网工具时，按界面提示选择哪个程序管理网络。
+- **图书馆**按校区、日期、人数和早晚查看可约时段，核对实际起止时间后提交。**体育场馆**可筛选项目、场次、时间和场地。涉及付款时，助手定位到选中的学校订单，验证码及最终确认由本人完成。
+- **我的预约**汇总待支付、即将开始和历史记录，提供到场提醒。学校服务暂时离线时保留上次成功取得的记录。
+- **软件更新**在菜单栏面板或「设置 → 通用」点「检查更新」。默认每天检查，自动下载并安装可在设置中开启。发现兼容的新版本后，Sparkle 校验并安排安装。检查更新会访问 GitHub，不向更新服务上传校园账号、密码或预约记录。
 
-- **账号与监测设置**管理账号、密码、自动认证及稳定检查间隔。留空的凭据字段沿用现有值，更改密码需要二次确认。
-- **立即认证／恢复重试**执行一次手动尝试。认证与外网复查期间合并重复点击。
-- **一键诊断**检查物理网络、校园门户、DNS、默认路由路径与物理直连，并显示系统代理配置的检测覆盖情况。
-- **最近故障与恢复**显示最近 200 条受控事件摘要，支持复制。
-- **菜单栏显示网速**开启即时流量显示。关闭后，仅在菜单展开期间按秒采样。
+| 菜单栏快看 | 主窗口（演示数据） |
+| --- | --- |
+| ![菜单栏](assistant/docs/screenshots/v2.0/quick.png) | ![体育场馆](assistant/docs/screenshots/v1.4/sports.png) |
 
-设置加载和保存通过后台队列处理。打开的设置窗口保留填写草稿，只提交实际修改的偏好字段。保存失败会显示错误并保留输入。诊断完成后更新结果，已关闭的结果窗口保持关闭。
+在[设置预览](assistant/docs/screenshots/v2.0/settings.png)中可以看到两个更新开关。截图来自不联网的演示模式，更新控件在此模式下置灰。
 
-## 自动恢复规则
+图书馆预约服务及其校外代理仍使用 HTTP。若需登录图书馆，请使用可信校园网络或学校认可的安全接入方式。
 
-程序保留外网可用、门户拦截和原因未知三种探测结果。只有在物理网络确认深大门户后才允许提交凭据。
+## 与原作者版本怎么选
 
-SRun 门户明确返回未在线，或物理探针收到指向已确认校园门户的可信 HTTP 重定向时，可以自动认证。宿舍门户的无账号识别响应只用于确认门户身份，会话状态保持未知。
+在 M 系列 Mac 上同时用校园网、场馆和图书馆，推荐下载本仓库的合并版。Windows 用户可以直接用原作者的 [v1.5.1](https://github.com/ATMLuck/AutoSZUWeb/releases/tag/v1.5.1)。Intel Mac 用户可以尝试该发行页标注为 Test 的 x86_64 包。两个项目分别编号，不能靠版本号判断哪一个更稳定。本版保留了 Mac 切网、唤醒后的恢复逻辑，并采纳了上游对认证失败日志的隐私改进。详见[逐项对照与验证范围](docs/UPSTREAM.md)。
 
-原因未知时在 2 秒和 5 秒后复查，仍无法判断则每 30 秒观察，并提供手动入口。DNS 故障、出口故障及探针超时会显示待确认状态。当前可信拦截识别覆盖 HTTP 3xx／511 的明确门户目标，实际门户返回的其他形式需要具体响应证据。
+## 从源码构建
 
-网络接口、默认出口、DNS、唤醒和配置变化会使旧任务失效。认证的每一步及结果发布都会复核，正在等待的网络请求支持取消。自动认证关闭后，常驻联网探测暂停，诊断与手动操作仍可使用。
+在 Apple Silicon Mac 安装完整 Xcode 和 Command Line Tools。当前发布使用 Xcode 27.2，Swift 6。首次构建需要下载锁定版本的 Sparkle。
 
-认证请求经过进程内状态与跨进程锁协调，锁覆盖门户再次确认、登录及外网复查。接口接受请求后继续检查外网，只有外网检查通过才记录恢复。认证冷却期间继续观察连接是否已经恢复。
-
-稳定联网时按 10、20、40、60 秒逐步降低检查频率。上限可选 30、60 或 120 秒。每轮优先使用最近成功的端点，失败时展开其他端点，成功端点每 10 分钟轮换。完整诊断收集所有端点结果。
-
-## 代理与网速
-
-默认路由探测使用 libcurl 的路由和环境代理行为。诊断同时显示系统 HTTP／SOCKS／PAC 配置是否存在以及当前覆盖范围。浏览器执行的系统代理或 PAC 路径需要结合其自身状态判断。
-
-网速取当前活动物理接口的字节计数，使用单调时钟计算。切换接口、链路变化、计数器重置及较长采样间隔会重新建立基线，正常的 32 位字节计数回绕仍可计算。
-
-## 本地数据
-
-数据目录为 `~/Library/Application Support/AutoSZUWeb`，权限为 `0700`。配置、密钥、事件与锁文件权限为 `0600`，启动及同值保存会修复旧权限。
-
-账号和密码采用 AES-GCM 加密，密钥保存于本机 `credential.key`。首次迁移可读取原有钥匙串条目。写入采用受限权限临时文件、同步和原子替换，文件类型、归属及写入错误会被检查。
-
-故障时间线位于 `events.json`。每日认证日志位于 `logs`。
-
-## 构建与验证
-
-需要 Apple Silicon Mac、macOS 14 及以上、Xcode Command Line Tools 和 Python 3。可通过 `xcode-select --install` 安装命令行开发工具。在仓库根目录执行以下命令。
-
-```bash
-./test.sh
-./build.sh
+```sh
+./assistant/scripts/build_release.sh
 ```
 
-构建产物为 `build/AutoSZUWeb.app`。工具链使用 Command Line Tools 中的编译器与 SDK，部署目标为 macOS 14、arm64。构建和测试共同读取 `tools/macos-toolchain.sh`。
+该脚本校验并编译本仓库的 C++/Objective-C++ 校园网内核，运行 Swift 测试，再将内核、依赖与许可装入 `assistant/dist/SZUReservationAssistant.app`。单独编译独立校园网工具可执行 `./build.sh`。运行内核测试可用 `AUTOSZUWEB_SKIP_UI_TESTS=1 ./test.sh`。发布版生成方法见[维护者发布说明](docs/RELEASING.md)。
 
-依赖固定在 `deps`，每次运行先校验 `deps/manifest.json` 中的 SHA-256。运行库为 libcurl 8.21.0、OpenSSL 3.6.3，其他动态库版本记录于文件名与清单。编译头文件为 curl 8.7.1 和 OpenSSL 3.5.4，使用兼容的公开 API。构建结果由 `AutoSZUWeb Local Signing` 本地身份签名，该身份不可用时使用 ad-hoc 签名。
+## 项目与许可
 
-测试使用合成账号、临时目录、本地 HTTP 服务与受控认证响应。统一入口覆盖旧逻辑、网络探测、取消、状态决策、设置并发、权限、CLI、卸载协调、AppKit 窗口、网速和通知进程回收。
-
-## 命令行
-
-推荐通过隐藏输入完成一次性认证。
-
-```bash
-/Applications/AutoSZUWeb.app/Contents/MacOS/AutoSZUWeb --login
-/Applications/AutoSZUWeb.app/Contents/MacOS/AutoSZUWeb --login 校园卡号
-/Applications/AutoSZUWeb.app/Contents/MacOS/AutoSZUWeb --password-stdin 校园卡号
-/Applications/AutoSZUWeb.app/Contents/MacOS/AutoSZUWeb --auto false
-/Applications/AutoSZUWeb.app/Contents/MacOS/AutoSZUWeb --settings
-/Applications/AutoSZUWeb.app/Contents/MacOS/AutoSZUWeb --history
-/Applications/AutoSZUWeb.app/Contents/MacOS/AutoSZUWeb --diagnose
-```
-
-`--password-stdin` 从标准输入读取一行密码。旧的两个位置参数调用继续兼容。一次性认证输出接口结果和外网复查结果，退出码 0 延续接口接受语义，1 为认证失败，2 为参数或输入错误，75 为已有认证正在进行。生命周期协调冲突返回 3。
-
-## 卸载与回退
-
-`--uninstall` 通过原有确认窗口启动卸载。程序先停止经验证的常驻后台，再取得独占生命周期锁。独立设置等数据窗口仍打开时，提示关闭窗口并保留数据。桌面 `userdata.txt` 根据来源记录与文件身份确认归属后清理。
-
-生命周期锁位于 `~/Library/Application Support/.AutoSZUWeb.lifecycle.lock`。卸载后保留这个空协调文件，避免并发启动绕过已有锁。数据目录覆盖变量会将协调锁隔离到对应测试根目录。
-
-更新前可保留当前 App 的副本，便于需要时回退。
-
-## 验证范围
-
-自动测试覆盖可重复的网络故障和认证流程中换网，实际校园门户与自然断网恢复需要继续结合真实使用观察。资源消耗使用同机测量记录，瞬时 CPU 与内存读数仅代表对应采样时刻。
-
-## 来源与许可
-
-本项目基于 ATMLuck 的 AutoSZUWeb 继续维护，保留原作者版权与 MIT 许可。本仓库集中整理 macOS 菜单栏、设置、网络监测和认证恢复等改动。[上游项目](https://github.com/ATMLuck/AutoSZUWeb) · [MIT 许可](LICENSE)
-
-打包的第三方依赖许可见 [第三方组件说明](THIRD_PARTY_NOTICES.md)。校徽素材来源记录见 [SOURCE.md](src-tree/res/szu/SOURCE.md)，相关标识权利归原权利人所有。
-
-如遇到问题，可在 [Issues](https://github.com/lany50/AutoSZUWeb-macOS/issues) 提供 macOS 版本、芯片型号、操作步骤和错误提示。发送诊断或日志前，请先检查其中的账号和网络地址信息。
+校园网工具基于 [ATMLuck/AutoSZUWeb](https://github.com/ATMLuck/AutoSZUWeb)，保留原作者版权与 [MIT 许可](LICENSE)。本项目由个人维护，不是深圳大学官方软件。学校标识归原权利人，第三方依赖有各自的许可。详见[依赖声明](THIRD_PARTY_NOTICES.md)及 [Sparkle 许可](assistant/Resources/Distribution/LICENSE-Sparkle.txt)。报告问题时请遮盖个人账号、订单号、凭据及网络日志中的个人信息。

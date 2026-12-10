@@ -1,0 +1,222 @@
+import AppKit
+import SwiftUI
+
+struct SportsTabView: View {
+    @Bindable var manager: ReservationManager
+    let onOpenPortal: (ReservationPortalTarget) -> Void
+    let onRequestSportsLogin: () -> Void
+    let onCheckSportsFunding: () -> Void
+    var onPayUnpaidOrder: (SportsUnpaidOrder) -> Void = { _ in }
+    var onRequestSMSLogin: () -> Void = {}
+    @State private var manualFunding = false
+    @State private var fundingInput = ""
+
+    private var snapshot: SportsScheduleSnapshot? { manager.sportsState.payload }
+    private var dates: [Date] {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX"); formatter.dateFormat = "yyyy-MM-dd"
+        let official = snapshot?.availableDates.compactMap(formatter.date(from:)) ?? []
+        if !official.isEmpty { return official }
+        return (0..<4).compactMap { Calendar.current.date(byAdding: .day, value: $0, to: Calendar.current.startOfDay(for: Date())) }
+    }
+
+    var body: some View {
+        let rows = (snapshot?.slots ?? []).filter { slot in
+            (!manager.sportsBrowsing.onlyAvailable || slot.status == .available) && (manager.selectedVenueName == "全部" || manager.selectedVenueName == slot.venueName)
+        }
+        let selected = rows.first { $0.id == manager.sportsBrowsing.selectedID }
+        let first = rows.first { $0.status == .available }
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 8) {
+                filters
+                AvailabilityStatus(state: manager.sportsState, retry: reload, login: onRequestSportsLogin)
+                if let note = manager.sportsConditionNote {
+                    Label(note, systemImage: "info.circle").font(.caption).foregroundStyle(.secondary)
+                }
+                if manager.sportsState.errorKind == .authExpired {
+                    Button("在官方页面完成二次验证", action: onRequestSMSLogin).buttonStyle(.link)
+                }
+            }.controlSize(.small).padding(.horizontal, 16).padding(.vertical, 10)
+            Divider()
+            AvailabilityWorkspace(hasSelection: selected != nil) {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack {
+                        Toggle("仅可约", isOn: $manager.sportsBrowsing.onlyAvailable).toggleStyle(.checkbox)
+                        Spacer()
+                        Button("选第一个可约") { manager.sportsBrowsing.selectedID = first?.id }
+                            .disabled(first == nil || !manager.sportsCanSubmit)
+                    }.controlSize(.small).padding(.horizontal, 16).padding(.vertical, 9)
+                    if rows.isEmpty {
+                        empty
+                    } else {
+                        ScrollViewReader { proxy in
+                            List(selection: $manager.sportsBrowsing.selectedID) {
+                                ForEach(rows) { slot in
+                                    Button {
+                                        manager.sportsBrowsing.selectedID = slot.id
+                                        if manager.settings.oneTapBookingEnabled, !NSEvent.modifierFlags.contains(.option),
+                                           slot.canDirectBook, manager.sportsCanSubmit { submit(slot) }
+                                    } label: {
+                                        HStack(spacing: 8) {
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                Text(slot.courtNumber).fontWeight(.medium)
+                                                Text(slot.venueName).font(.caption).foregroundStyle(.secondary)
+                                            }
+                                            Spacer(minLength: 4)
+                                            VStack(alignment: .trailing, spacing: 3) {
+                                                Text(slot.priceText ?? "价格待确认").monospacedDigit()
+                                                Text(slot.status.displayName).font(.caption).foregroundStyle(.secondary)
+                                            }
+                                        }.padding(.vertical, 3).contentShape(Rectangle())
+                                    }.buttonStyle(.plain).tag(slot.id).id(slot.id)
+                                }
+                            }.listStyle(.inset)
+                            .onChange(of: manager.sportsBrowsing.selectedID, initial: true) { if let id = manager.sportsBrowsing.selectedID { proxy.scrollTo(id) } }
+                        }
+                    }
+                }
+            } detail: {
+                if let selected { detail(selected) }
+                else { BookingDetailPlaceholder(title: "选择场地后可查看费用、日期和时段。") }
+            }
+            if manager.settings.oneTapBookingEnabled {
+                Text("一键预约已开启 · 按住 ⌥ 点场地可先查看详情").font(.caption).foregroundStyle(.secondary).padding(.horizontal, 16).padding(.vertical, 4)
+            }
+            Divider()
+            SZUFooterBar(updatedAt: manager.sportsState.lastUpdatedAt, isLoading: manager.sportsState.isLoading, onRefresh: reload)
+        }
+        .alert("手动校对体育经费", isPresented: $manualFunding) {
+            TextField("余额（元）", text: $fundingInput)
+            Button("取消", role: .cancel) {}
+            Button("保存") { manager.settings.updateSportsFunding(amount: fundingInput, rawText: fundingInput, source: .manual) }
+                .disabled(SportsFundingSnapshot.normalizeAmount(fundingInput) == nil)
+        }
+        #if DEBUG
+        .task(id: first?.id) {
+            if AppRuntime.isIsolated, ProcessInfo.processInfo.environment["SZU_PANEL_PREVIEW_DETAIL"] == "1",
+               let first { manager.sportsBrowsing.selectedID = first.id }
+        }
+        #endif
+        .onChange(of: manager.selectedVenueName) { manager.sportsBrowsing.selectedID = nil }
+    }
+
+    private var filters: some View {
+        WrappingFlowLayout(horizontalSpacing: 14, verticalSpacing: 8) {
+            Picker("校区", selection: Binding(get: { manager.selectedSportsCampus }, set: {
+                manager.selectedSportsCampus = $0; manager.selectedSportType = "全部"; resetTime()
+            })) { ForEach(Campus.allCases) { Text($0.displayName).tag($0) } }.fixedSize()
+            Picker("日期", selection: Binding(get: { manager.selectedSportsDate }, set: {
+                manager.selectedSportsDate = $0; resetTime()
+            })) { ForEach(dates, id: \.self) { Text(SZUDateFormatting.shortDateLabel(for: $0)).tag($0) } }.fixedSize()
+            Picker("场次", selection: Binding(get: { manager.selectedSportsBookingMode }, set: {
+                manager.selectedSportsBookingMode = $0; resetTime()
+            })) { ForEach(SportsBookingMode.allCases) { Text($0.displayName).tag($0) } }.fixedSize()
+            if let snapshot {
+                if !snapshot.sportTypes.isEmpty {
+                    Picker("项目", selection: Binding(get: { manager.selectedSportType }, set: {
+                        manager.selectedSportType = $0; resetTime()
+                    })) { ForEach(snapshot.sportTypes, id: \.self) { Text($0) } }.fixedSize()
+                }
+                if !snapshot.timeSlots.isEmpty {
+                    Picker("时段", selection: Binding(get: { manager.selectedSportsTimeRange }, set: {
+                        manager.selectedSportsTimeRange = $0; manager.selectedVenueName = "全部"; reload()
+                    })) {
+                        if manager.selectedSportsTimeRange == nil { Text("无可约时段").tag(String?.none) }
+                        ForEach(snapshot.timeSlots) { time in
+                            Text(time.code + (time.isDisabled ? "（不可约）" : "")).tag(Optional(time.code)).disabled(time.isDisabled)
+                        }
+                    }.fixedSize()
+                }
+                if snapshot.venues.count > 1 {
+                    Picker("场馆", selection: $manager.selectedVenueName) {
+                        Text("全部场馆").tag("全部")
+                        ForEach(snapshot.venues, id: \.self) { Text($0) }
+                    }.fixedSize()
+                }
+            }
+            balanceControl
+        }
+    }
+
+    private var balanceControl: some View {
+        let funding = manager.settings.sportsFunding.flatMap { $0.source == .ehallVenueAccount ? nil : $0 }
+        return Button {
+            manager.sportsBrowsing.showBalances.toggle()
+        } label: {
+            Label(funding.map { "体育经费 ¥\($0.amount)" } ?? "经费与余额", systemImage: "creditcard")
+        }
+        .fixedSize().buttonStyle(.bordered)
+        .popover(isPresented: $manager.sportsBrowsing.showBalances) {
+            VStack(alignment: .leading, spacing: 12) {
+                LabeledContent("体育经费", value: funding.map { "¥\($0.amount)" } ?? "未查询")
+                if let funding { Text("\(funding.source.displayName) · \(funding.ageDescription)").font(.caption).foregroundStyle(.secondary) }
+                LabeledContent("场馆退款余额", value: snapshot?.refundBalanceText.map { "¥\($0)" } ?? "未取得")
+                Divider()
+                HStack {
+                    Button("从校园卡门户查询…") { manager.sportsBrowsing.showBalances = false; onCheckSportsFunding() }
+                    Button("手动校对…") {
+                        fundingInput = funding?.amount ?? ""
+                        manager.sportsBrowsing.showBalances = false
+                        manualFunding = true
+                    }
+                }
+                if !manager.unpaidSportsOrders.isEmpty {
+                    Menu("待支付（\(manager.unpaidSportsOrders.count)）") {
+                        ForEach(manager.unpaidSportsOrders) { order in
+                            Button("\(order.dateText) \(order.timeRange) · \(order.venueName) \(order.summary)") {
+                                manager.sportsBrowsing.showBalances = false
+                                onPayUnpaidOrder(order)
+                            }
+                        }
+                    }
+                }
+            }.padding(16).frame(minWidth: 265).controlSize(.small)
+        }
+    }
+
+    private var empty: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "sportscourt").font(.title2)
+            Text(snapshot == nil ? "暂无可显示的场地" : "当前条件下没有场地").font(.headline)
+            if snapshot != nil { Text("试试其他时段、项目或日期。").font(.callout) }
+            else if !manager.sportsState.isLoading {
+                Button("在官网查看") { onOpenPortal(.init(systemTitle: "体育场馆", url: SportsVenueSlot.officialEntryURL,
+                                                      selectionSummary: "体育场馆", isMockTarget: false)) }
+            }
+        }.foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func detail(_ slot: SportsVenueSlot) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("预约详情").font(.subheadline).foregroundStyle(.secondary)
+                Spacer()
+                Button { manager.sportsBrowsing.selectedID = nil } label: { Label("关闭详情", systemImage: "xmark").labelStyle(.iconOnly) }
+                    .buttonStyle(.borderless).accessibilityLabel("关闭预约详情").keyboardShortcut(.cancelAction)
+            }
+            Text("\(slot.sportType) · \(slot.courtNumber)").font(.headline)
+            Text("\(slot.campus.displayName) · \(slot.venueName)").font(.callout)
+            Text("\(slot.dateText)  \(slot.timeRange)").monospacedDigit()
+            LabeledContent("场次", value: slot.bookingMode.displayName)
+            LabeledContent("费用", value: slot.priceText ?? "以官网为准")
+            if slot.canDirectBook {
+                Button(manager.isSubmittingSports ? "正在预约…" : "预约此场地") { submit(slot) }
+                    .buttonStyle(.borderedProminent).disabled(!manager.sportsCanSubmit)
+            } else {
+                Text(slot.status == .available ? "请在官网完成此场地的预约。" : slot.status.displayName).foregroundStyle(.secondary)
+            }
+            Button("在官网查看") { onOpenPortal(manager.portalTarget(for: slot)) }.buttonStyle(.link)
+        }.font(.callout)
+    }
+
+    private func reload() { manager.sportsBrowsing.selectedID = nil; Task { await manager.refreshSports() } }
+    private func resetTime() {
+        manager.selectedSportsTimeRange = nil; manager.selectedVenueName = "全部"; reload()
+    }
+    private func submit(_ slot: SportsVenueSlot) {
+        Task {
+            do { _ = try await manager.submitSportsBooking(slot: slot); manager.sportsBrowsing.selectedID = nil }
+            catch { manager.presentBookingError(error) }
+        }
+    }
+}

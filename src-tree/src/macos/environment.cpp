@@ -16,6 +16,24 @@ namespace Observation
             return CFStringGetCString(static_cast<CFStringRef>(value), buffer,
                 sizeof(buffer), kCFStringEncodingUTF8) ? buffer : "";
         }
+        std::string SignatureHash(CFDictionaryRef ipv4)
+        {
+            const auto value = CFDictionaryGetValue(ipv4, CFSTR("NetworkSignatureHash"));
+            if (!value || CFGetTypeID(value) != CFDataGetTypeID()) return {};
+            const auto data = static_cast<CFDataRef>(value);
+            const auto length = CFDataGetLength(data);
+            if (length <= 0 || length > 64) return {};
+            constexpr char hex[] = "0123456789abcdef";
+            const auto bytes = CFDataGetBytePtr(data);
+            std::string result;
+            result.reserve(2 * length);
+            for (CFIndex i = 0; i < length; ++i)
+            {
+                result += hex[bytes[i] >> 4];
+                result += hex[bytes[i] & 15];
+            }
+            return result;
+        }
         CFDictionaryRef Dictionary(SCDynamicStoreRef store, CFStringRef key)
         {
             CFPropertyListRef value = SCDynamicStoreCopyValue(store, key);
@@ -29,6 +47,7 @@ namespace Observation
     Environment ReadEnvironment()
     {
         Environment env;
+        std::string linkLocalInterface;
         ifaddrs* list = nullptr;
         if (getifaddrs(&list) == 0)
         {
@@ -41,12 +60,22 @@ namespace Observation
                 if (name.rfind("en", 0) != 0) continue;
                 auto* address = reinterpret_cast<sockaddr_in*>(item->ifa_addr);
                 const auto ip = ntohl(address->sin_addr.s_addr);
-                if (ip == 0 || (ip >> 16) == 0xa9fe) continue;
+                if (ip == 0) continue;
+                if ((ip >> 16) == 0xa9fe)
+                {
+                    if (linkLocalInterface.empty()) linkLocalInterface = name;
+                    continue;
+                }
                 char buffer[INET_ADDRSTRLEN] = {};
                 inet_ntop(AF_INET, &address->sin_addr, buffer, sizeof(buffer));
                 if (env.localIp.empty()) { env.interfaceName = name; env.localIp = buffer; }
             }
             freeifaddrs(list);
+        }
+        if (env.localIp.empty() && !linkLocalInterface.empty())
+        {
+            env.interfaceName = linkLocalInterface;
+            env.linkLocalOnly = true;
         }
         SCDynamicStoreRef store = SCDynamicStoreCreate(nullptr, CFSTR("AutoSZUWeb"), nullptr, nullptr);
         if (!store) return env;
@@ -98,8 +127,9 @@ namespace Observation
                     const auto address = String(CFArrayGetValueAtIndex(addresses, 0));
                     if (!address.empty() && address.rfind("169.254.", 0) != 0)
                     {
-                        env.interfaceName = name; env.localIp = address;
+                        env.interfaceName = name; env.localIp = address; env.linkLocalOnly = false;
                         env.router = String(CFDictionaryGetValue(ipv4, CFSTR("Router")));
+                        env.physicalNetworkSignature = SignatureHash(ipv4);
                         auto dnsKey = CFStringCreateWithFormat(nullptr, nullptr,
                             CFSTR("State:/Network/Service/%@/DNS"), service);
                         auto* dns = Dictionary(store, dnsKey);
@@ -114,6 +144,11 @@ namespace Observation
                         }
                         CFRelease(ipv4);
                         break;
+                    }
+                    else if (env.localIp.empty() && address.rfind("169.254.", 0) == 0)
+                    {
+                        env.interfaceName = name;
+                        env.linkLocalOnly = true;
                     }
                 }
                 CFRelease(ipv4);
