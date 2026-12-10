@@ -10,26 +10,61 @@ APP="$ROOT/build/AutoSZUWeb.app"
 VERSION="$(sed -n 's/.*String = "\([^"]*\)".*/\1/p' "$SRC/include/app_version.h")"
 
 mkdir -p "$ROOT/build"
-rm -f "$ROOT/build/AutoSZUWeb"
-
-echo "==> 编译"
-"$CXX" "${COMMON[@]}" -O2 \
-  "$SRC/src/AutoSZUWeb.cpp" "$SRC/src/commands.cpp" "$SRC/src/verified_auth.cpp" "$SRC/src/web.cpp" "$SRC/src/srun.cpp" \
-  "$SRC/src/cli.cpp" "$SRC/src/config.cpp" "$SRC/src/internal/credential_crypto.cpp" \
-  "$SRC/src/platform_support.cpp" "$SRC/src/runtime.cpp" "$SRC/src/sys.cpp" \
-  "$SRC/src/uninstall.cpp" "$SRC/src/user_data.cpp" "$SRC/src/status.cpp" \
-  "$SRC/src/network_observation.cpp" "$SRC/src/campus_hint.cpp" "$SRC/src/macos/environment.cpp" \
-  "$SRC/src/macos/global_cli.cpp" "$SRC/src/macos/resident.cpp" \
-  "$SRC/src/macos/proxy_tunnel.cpp" "$SRC/src/macos/proxy_pause.cpp" \
-  "$SRC/src/json_store.cpp" "$SRC/src/settings.cpp" "$SRC/src/event_history.cpp" "$SRC/src/wake_signal.cpp" "$SRC/src/macos/network_events.mm" \
-  "$SRC/src/macos/app_windows.mm" \
-  "$SRC/src/macos/ui.mm" "$SRC/src/macos/statusbar.mm" "$SRC/src/macos/netstats.mm" "$SRC/src/macos/notify.mm" "$SRC/src/macos/sys.cpp" "$SRC/src/macos/file_path.cpp" \
-  "$SRC/src/macos/runtime_status.cpp" "$SRC/src/macos/wifi_recovery.mm" \
-  "$SRC/src/posix/network.cpp" "$SRC/src/posix/single_instance.cpp" \
+OBJECT_DIR="$(mktemp -d "$ROOT/build/.objects.XXXXXX")"
+trap 'rm -rf "$OBJECT_DIR"' EXIT
+# Compile each translation unit separately, so diagnostics identify the affected file.
+sources=(
+  AutoSZUWeb.cpp
+  commands.cpp
+  verified_auth.cpp
+  web.cpp
+  srun.cpp
+  cli.cpp
+  config.cpp
+  internal/credential_crypto.cpp
+  platform_support.cpp
+  runtime.cpp
+  sys.cpp
+  uninstall.cpp
+  user_data.cpp
+  status.cpp
+  network_observation.cpp
+  campus_hint.cpp
+  macos/environment.cpp
+  macos/global_cli.cpp
+  macos/resident.cpp
+  macos/proxy_tunnel.cpp
+  macos/proxy_pause.cpp
+  json_store.cpp
+  settings.cpp
+  event_history.cpp
+  wake_signal.cpp
+  macos/network_events.mm
+  macos/app_windows.mm
+  macos/ui.mm
+  macos/statusbar.mm
+  macos/netstats.mm
+  macos/notify.mm
+  macos/sys.cpp
+  macos/file_path.cpp
+  macos/runtime_status.cpp
+  macos/wifi_recovery.mm
+  posix/network.cpp
+  posix/single_instance.cpp
+)
+objects=()
+for unit in "${sources[@]}"; do
+  object="$OBJECT_DIR/${unit//\//_}.o"
+  printf '==> 编译 %s\n' "$unit"
+  "$CXX" "${COMMON[@]}" -O2 -c "$SRC/src/$unit" -o "$object"
+  objects+=("$object")
+done
+echo "==> 链接"
+"$CXX" "${COMMON[@]}" -O2 "${objects[@]}" \
   -framework CoreWLAN -framework Cocoa -framework Security -framework Foundation -framework UserNotifications -framework SystemConfiguration \
   "$FW_SRC/libcurl.4.dylib" "$FW_SRC/libssl.3.dylib" "$FW_SRC/libcrypto.3.dylib" \
-  -o "$ROOT/build/AutoSZUWeb" || { echo "编译失败"; exit 1; }
-[[ -x "$ROOT/build/AutoSZUWeb" ]] || { echo "编译失败"; exit 1; }
+  -o "$OBJECT_DIR/AutoSZUWeb"
+mv "$OBJECT_DIR/AutoSZUWeb" "$ROOT/build/AutoSZUWeb"
 
 echo "==> 组装 bundle"
 rm -rf "$APP"
