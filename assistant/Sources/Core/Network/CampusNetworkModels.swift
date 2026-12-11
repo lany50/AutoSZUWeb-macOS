@@ -77,24 +77,36 @@ public struct CampusNetworkSnapshot: Sendable, Equatable {
         }
     }
 
+    static let heartbeatTimeout: TimeInterval = 90
+
+    func isStale(at now: Date) -> Bool {
+        updatedAt.map { now.timeIntervalSince($0) >= Self.heartbeatTimeout } ?? false
+    }
+
     /// An old heartbeat can identify a resident process, but cannot attest that the network is online.
     func displaySnapshot(at now: Date) -> Self {
-        guard let updatedAt, now.timeIntervalSince(updatedAt) >= 90 else { return self }
+        guard isStale(at: now) else { return self }
         var uncertain = Self()
         uncertain.state = .attention
         uncertain.stateText = "状态待更新"
         uncertain.detail = "上次校园网状态已过期，可刷新状态或运行诊断。"
         uncertain.updatedAt = updatedAt
         uncertain.pid = pid
+        uncertain.autoAuth = autoAuth
+        uncertain.version = version
         return uncertain
     }
 
     /// 面板上的一句话摘要。
-    public var summary: String {
+    public var summary: String { summary(at: Date()) }
+
+    func summary(at now: Date) -> String {
         switch state {
         case .online:
             if let next = nextCheckAt {
-                let seconds = max(0, Int(next.timeIntervalSinceNow.rounded()))
+                let remaining = next.timeIntervalSince(now)
+                guard remaining > 0 else { return "外网可用 · 等待复查结果" }
+                let seconds = Int(remaining.rounded(.up))
                 return "外网可用 · \(seconds) 秒后复查"
             }
             return "外网可用"

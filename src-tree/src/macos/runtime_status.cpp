@@ -3,14 +3,17 @@
 #include "app_version.h"
 #include "file_path.h"
 #include "json_store.h"
+#include "runtime_status_writer.h"
 #include "status.h"
 
 #include <nlohmann/json.hpp>
 
 #include <atomic>
 #include <chrono>
-#include <cstdio>
+#include <condition_variable>
 #include <ctime>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -32,7 +35,7 @@ namespace
         return "unknown";
     }
 
-    std::string Serialize()
+    nlohmann::json Payload()
     {
         const Status::Snapshot snapshot = Status::Get();
         nlohmann::json data = nlohmann::json::object();
@@ -40,7 +43,6 @@ namespace
         data["version"] = AppVersion::String;
         data["embedded"] = true;
         data["pid"] = static_cast<int>(getpid());
-        data["updated_at"] = static_cast<long long>(std::time(nullptr));
         data["state"] = StateKey(snapshot.state);
         data["state_text"] = Status::StateText(snapshot.state);
         data["detail"] = snapshot.detail;
@@ -61,8 +63,36 @@ namespace
         data["probe_count"] = snapshot.probeCount;
         data["power_saving"] = snapshot.powerSaving;
         data["online_since"] = snapshot.onlineSince;
-        return data.dump(2) + "\n";
+        return data;
     }
+
+    struct StatusSignal
+    {
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool pending = false;
+    };
+}
+
+RuntimeStatus::Writer::Clock::time_point RuntimeStatus::Writer::Refresh(Clock::time_point now, std::time_t wallNow)
+{
+    constexpr auto heartbeat = std::chrono::seconds(30);
+    auto data = Payload();
+    // Compare only the fields the host can display. Add the timestamp after deciding to publish.
+    auto payload = data.dump();
+    if (payload == lastPayload_ && now < deadline_ && wallNow >= lastWall_ &&
+        std::difftime(wallNow, lastWall_) < heartbeat.count())
+        return deadline_;
+
+    data["updated_at"] = static_cast<long long>(wallNow);
+    std::string error;
+    if (JsonStore::AtomicReplacePrivateFile(path_, data.dump(2) + "\n", error)) {
+        lastPayload_ = std::move(payload);
+        lastWall_ = wallNow;
+        deadline_ = now + heartbeat;
+        return deadline_;
+    }
+    return now + std::chrono::seconds(1);
 }
 
 void RuntimeStatus::StartPublisher()
@@ -73,25 +103,28 @@ void RuntimeStatus::StartPublisher()
     std::thread([] {
         const fs::path configPath = GetConfigPath();
         if (configPath.empty()) return;
-        const fs::path path = configPath.parent_path() / "runtime-status.json";
-        std::string last;
+        Writer writer(configPath.parent_path() / "runtime-status.json");
+        auto signal = std::make_shared<StatusSignal>();
+        // Only embedded mode starts this publisher. Standalone mode owns the same callback for its UI.
+        Status::SetChangeCallback([signal] {
+            std::lock_guard<std::mutex> lock(signal->mutex);
+            signal->pending = true;
+            signal->changed.notify_one();
+        });
         while (true)
         {
-            std::string bytes;
+            auto next = Writer::Clock::now() + std::chrono::seconds(1);
             try
             {
-                bytes = Serialize();
+                next = writer.Refresh(Writer::Clock::now(), std::time(nullptr));
             }
             catch (...)
             {
-                bytes.clear();
+                // Keep the previous file and retry. No successful heartbeat was recorded.
             }
-            if (!bytes.empty() && bytes != last)
-            {
-                std::string error;
-                if (JsonStore::AtomicReplacePrivateFile(path, bytes, error)) last = bytes;
-            }
-            std::this_thread::sleep_for(std::chrono::seconds(1));
+            std::unique_lock<std::mutex> lock(signal->mutex);
+            signal->changed.wait_until(lock, next, [&] { return signal->pending; });
+            signal->pending = false;
         }
     }).detach();
 }

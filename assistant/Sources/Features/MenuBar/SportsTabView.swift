@@ -6,7 +6,7 @@ struct SportsTabView: View {
     let onOpenPortal: (ReservationPortalTarget) -> Void
     let onRequestSportsLogin: () -> Void
     let onCheckSportsFunding: () -> Void
-    var onPayUnpaidOrder: (SportsUnpaidOrder) -> Void = { _ in }
+    var onPayUnpaidOrder: (String) -> Void = { _ in }
     var onRequestSMSLogin: () -> Void = {}
     @State private var manualFunding = false
     @State private var fundingInput = ""
@@ -165,15 +165,27 @@ struct SportsTabView: View {
                         manualFunding = true
                     }
                 }
-                if !manager.unpaidSportsOrders.isEmpty {
-                    Menu("待支付（\(manager.unpaidSportsOrders.count)）") {
-                        ForEach(manager.unpaidSportsOrders) { order in
-                            Button("\(order.dateText) \(order.timeRange) · \(order.venueName) \(order.summary)") {
-                                manager.sportsBrowsing.showBalances = false
-                                onPayUnpaidOrder(order)
+                HStack {
+                    if manager.unpaidSportsOrders.isEmpty {
+                        LabeledContent("待支付订单", value: manager.sportsPaymentSummary)
+                    } else {
+                        Menu("待支付订单 · \(manager.sportsPaymentSummary)") {
+                            ForEach(manager.unpaidSportsOrders) { order in
+                                Button("\(order.dateText) \(order.timeRange) · \(order.location) \(order.title)") {
+                                    guard let id = order.paymentOrderID else { return }
+                                    manager.sportsBrowsing.showBalances = false
+                                    onPayUnpaidOrder(id)
+                                }.disabled(!manager.canPaySportsOrder(order))
                             }
                         }
                     }
+                    Button {
+                        Task { await manager.refreshMyReservations() }
+                    } label: {
+                        Label("刷新订单", systemImage: "arrow.clockwise").labelStyle(.iconOnly)
+                    }
+                    .disabled(manager.isRefreshingReservations)
+                    .help("刷新订单")
                 }
             }.padding(16).frame(minWidth: 265).controlSize(.small)
         }
@@ -204,8 +216,13 @@ struct SportsTabView: View {
             Text("\(slot.dateText)  \(slot.timeRange)").font(SZUTheme.itemTitle).monospacedDigit()
             Text("\(slot.bookingMode.displayName) · \(slot.priceText ?? "费用以官网为准")").font(SZUTheme.reading.weight(.medium))
             if slot.canDirectBook {
-                Button(manager.isSubmittingSports ? "正在预约…" : "预约此场地") { submit(slot) }
-                    .buttonStyle(.borderedProminent).controlSize(.large).disabled(!manager.sportsCanSubmit)
+                let key = manager.receiptKey(for: slot)
+                if manager.isBookingProtected(key), !manager.isSubmittingSports {
+                    PendingReceiptActions(confirmed: manager.receiptWasConfirmed(key), check: { Task { await manager.checkPendingReceipt(key) } }, allowNew: { manager.allowNewBooking(afterChecking: key) })
+                } else {
+                    Button(manager.isSubmittingSports ? "正在处理…" : "预约此场地") { submit(slot) }
+                        .buttonStyle(.borderedProminent).controlSize(.large).disabled(!manager.sportsCanSubmit)
+                }
             } else {
                 Text(slot.status == .available ? "请在官网完成此场地的预约。" : slot.status.displayName).foregroundStyle(.secondary)
             }

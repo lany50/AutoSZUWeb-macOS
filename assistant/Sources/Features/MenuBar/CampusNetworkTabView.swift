@@ -11,6 +11,7 @@ struct CampusNetworkTabView: View {
     @State private var accountInput = ""
     @State private var passwordInput = ""
     @State private var saveMessage: String?
+    @State private var workspaceVisible = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -39,6 +40,13 @@ struct CampusNetworkTabView: View {
             SZUFooterBar(updatedAt: network.snapshot.updatedAt, isLoading: network.isDiagnosing || network.isAuthenticating) {
                 network.refreshStatus()
             }
+        }
+        .onAppear {
+            workspaceVisible = PinnedWindowController.shared.window?.occlusionState.contains(.visible) == true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)) { event in
+            guard let window = event.object as? NSWindow, window === PinnedWindowController.shared.window else { return }
+            workspaceVisible = window.occlusionState.contains(.visible)
         }
     }
 
@@ -91,10 +99,18 @@ struct CampusNetworkTabView: View {
                     }
                 }
 
-                Text(network.isEngineRunning ? snapshot.summary : (network.lastError ?? "正在安装/启动认证内核…"))
-                    .font(SZUTheme.reading)
-                    .foregroundStyle(SZUTheme.supportingText)
-                    .fixedSize(horizontal: false, vertical: true)
+                Group {
+                    if workspaceVisible, network.isEngineRunning, snapshot.state == .online, snapshot.nextCheckAt != nil {
+                        TimelineView(.periodic(from: .now, by: 1)) { tick in
+                            Text(snapshot.displaySnapshot(at: tick.date).summary(at: tick.date))
+                        }
+                    } else {
+                        Text(network.isEngineRunning ? snapshot.summary : (network.lastError ?? "正在安装/启动认证内核…"))
+                    }
+                }
+                .font(SZUTheme.reading)
+                .foregroundStyle(SZUTheme.supportingText)
+                .fixedSize(horizontal: false, vertical: true)
 
                 WrappingFlowLayout(horizontalSpacing: 8, verticalSpacing: 6) {
                     infoChip(snapshot.networkLabel.isEmpty ? "网络识别中" : snapshot.networkLabel)
@@ -116,8 +132,8 @@ struct CampusNetworkTabView: View {
                         .foregroundStyle(SZUTheme.supportingText)
                 }
 
-                if let updated = snapshot.updatedAt, Date().timeIntervalSince(updated) > 20 {
-                    Text("状态已 \(Int(Date().timeIntervalSince(updated))) 秒未更新")
+                if snapshot.isStale(at: Date()) {
+                    Text("内核状态已至少 \(Int(CampusNetworkSnapshot.heartbeatTimeout)) 秒未更新")
                         .font(SZUTheme.supporting)
                         .foregroundStyle(SZUTheme.warning())
                 }

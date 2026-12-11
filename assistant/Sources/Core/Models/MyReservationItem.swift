@@ -3,6 +3,7 @@ import Foundation
 public enum ReservationSystemKind: String, CaseIterable, Codable, Sendable {
     case library = "图书馆"
     case sports = "体育场馆"
+    case community = "学生社区空间"
 }
 
 public enum ReservationRecordStatus: String, Codable, Sendable {
@@ -22,6 +23,8 @@ public struct MyReservationItem: Identifiable, Hashable, Codable, Sendable {
     public let timeRange: String
     public let status: ReservationRecordStatus
     public let paymentOrderID: String?
+    /// Set only when the school row identifies the signed-in booking account, resource, order and status.
+    public let bookingResourceID: String?
     public let priceText: String?
     public let officialURL: URL
     public let isMockData: Bool
@@ -36,6 +39,7 @@ public struct MyReservationItem: Identifiable, Hashable, Codable, Sendable {
         status: ReservationRecordStatus,
         priceText: String? = nil,
         paymentOrderID: String? = nil,
+        bookingResourceID: String? = nil,
         officialURL: URL,
         isMockData: Bool
     ) {
@@ -47,6 +51,7 @@ public struct MyReservationItem: Identifiable, Hashable, Codable, Sendable {
         self.timeRange = timeRange
         self.status = status
         self.paymentOrderID = paymentOrderID?.isEmpty == false ? paymentOrderID : nil
+        self.bookingResourceID = bookingResourceID
         self.priceText = priceText
         self.officialURL = officialURL
         self.isMockData = isMockData
@@ -61,7 +66,12 @@ public enum ReservationSection: String, CaseIterable, Identifiable {
 }
 
 extension ReservationSystemKind {
-    var storageName: String { self == .library ? "library" : "sports" }
+    var storageName: String {
+        switch self { case .library: "library"; case .sports: "sports"; case .community: "community" }
+    }
+    var symbol: String {
+        switch self { case .library: "books.vertical"; case .sports: "sportscourt"; case .community: "building.2" }
+    }
 }
 
 extension MyReservationItem {
@@ -77,8 +87,12 @@ extension MyReservationItem {
         case .cancelled, .completed: return .history
         case .upcoming, .active:
             if let end = timeRange.split(separator: "-").last,
-               let endDate = NotificationManager.parseStartDate(dateText: dateText, timeRange: String(end)),
-               endDate <= now { return .history }
+               var endDate = NotificationManager.parseStartDate(dateText: dateText, timeRange: String(end)) {
+                if system == .community, let startDate, endDate <= startDate {
+                    endDate = endDate.addingTimeInterval(24 * 3600) // School times are in Asia/Shanghai.
+                }
+                if endDate <= now { return .history }
+            }
             return .upcoming
         }
     }

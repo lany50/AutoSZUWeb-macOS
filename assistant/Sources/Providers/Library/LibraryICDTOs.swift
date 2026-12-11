@@ -89,12 +89,35 @@ public struct ICReserveDeviceDTO: Decodable, Sendable {
 }
 
 public struct ICMyReservationDevDTO: Decodable, Sendable {
+    public let devId: Int?
+    private enum CodingKeys: String, CodingKey { case devId, devName, labName, roomName }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        devId = (try? values.decode(Int.self, forKey: .devId)) ??
+            (try? values.decode(String.self, forKey: .devId)).flatMap(Int.init)
+        devName = try values.decodeIfPresent(String.self, forKey: .devName)
+        labName = try values.decodeIfPresent(String.self, forKey: .labName)
+        roomName = try values.decodeIfPresent(String.self, forKey: .roomName)
+    }
+
     public let devName: String?
     public let labName: String?
     public let roomName: String?
 }
 
+/// School responses can encode the booking account as a number or a string.
+struct ICReservationAccount: Decodable, Sendable {
+    let number: Int?
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer()
+        number = (try? raw.decode(Int.self)) ??
+            (try? raw.decode(String.self)).flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    }
+}
+
 public struct ICMyReservationDTO: Decodable, Sendable {
+    let appAccNo: ICReservationAccount?
     public let uuid: String?
     public let resvId: Int?
     public let resvBeginTime: FlexibleICTimestamp?

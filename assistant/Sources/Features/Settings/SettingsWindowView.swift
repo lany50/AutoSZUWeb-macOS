@@ -269,7 +269,7 @@ struct SettingsWindowView: View {
             }
 
             HStack {
-                Toggle("图书馆和体育场馆预约开始前 15 分钟提醒", isOn: Binding(
+                Toggle("已同步的预约开始前 15 分钟提醒", isOn: Binding(
                     get: { manager.settings.remindersEnabled },
                     set: { enabled in
                         Task { await manager.setRemindersEnabled(enabled) }

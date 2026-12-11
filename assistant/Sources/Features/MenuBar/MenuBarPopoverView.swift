@@ -77,7 +77,10 @@ final class AssistantSession {
         Task {
             switch tab {
             case .library: await manager.refreshLibrary()
-            case .sports: await manager.refreshSports()
+            case .sports:
+                async let venues: Void = manager.refreshSports()
+                async let orders: Void = manager.refreshMyReservations()
+                _ = await (venues, orders)
             case .myReservations: await manager.refreshMyReservations()
             case .campusNetwork: network.refreshStatus()
             case .communitySpaces: communityRefreshID += 1
@@ -164,7 +167,7 @@ struct AssistantWorkspace: View {
             LibraryTabView(manager: manager, onOpenPortal: session.portal, onRequestLibraryLogin: session.loginLibrary)
         case .sports:
             SportsTabView(manager: manager, onOpenPortal: session.portal, onRequestSportsLogin: session.loginSports,
-                          onCheckSportsFunding: session.checkFunding, onPayUnpaidOrder: { session.pay($0.id) },
+                          onCheckSportsFunding: session.checkFunding, onPayUnpaidOrder: session.pay,
                           onRequestSMSLogin: session.secondFactor)
         case .myReservations:
             MyReservationsTabView(manager: manager, onOpenPortal: session.portal, onRequestLibraryLogin: session.loginLibrary,
@@ -200,7 +203,10 @@ struct MenuBarPopoverView: View {
     }
 
     private var nextSummary: String {
-        if let next { return "\(next.dateText)  \(next.timeRange)" }
+        if let next {
+            let suffix = manager.staleReservationSources.contains(next.system) ? " · 上次同步" : ""
+            return "\(next.dateText)  \(next.timeRange)" + suffix
+        }
         switch manager.myReservationsState {
         case .idle, .loading: return "正在同步预约…"
         case .failed: return "预约未能同步"
@@ -236,9 +242,8 @@ struct MenuBarPopoverView: View {
             summaryButton("下一条预约", value: nextSummary, symbol: "calendar", destination: .myReservations,
                           detail: next.map { [$0.title, $0.location].filter { !$0.isEmpty }.joined(separator: " · ") }, rowID: next?.rowID)
                 .keyboardShortcut("3", modifiers: .command)
-                .help("查看图书馆和体育场馆的预约")
-            let count = max(manager.unpaidSportsOrders.count, manager.myReservationsState.payload?.filter { $0.status == .pendingPayment }.count ?? 0)
-            summaryButton("待支付订单", value: count > 0 ? "\(count) 笔待处理" : paymentSummary,
+                .help("查看图书馆、体育场馆和已同步的社区预约")
+            summaryButton("待支付订单", value: manager.sportsPaymentSummary,
                           symbol: "creditcard", destination: .myReservations)
             summaryButton("校园网", value: networkSummary, symbol: "wifi", destination: .campusNetwork)
                 .keyboardShortcut("4", modifiers: .command)
@@ -271,14 +276,6 @@ struct MenuBarPopoverView: View {
 
     private var networkSummary: String {
         session.network.statusTitle
-    }
-
-    private var paymentSummary: String {
-        switch manager.myReservationsState {
-        case .idle, .loading: "同步中"
-        case .stale, .failed: "状态待核对"
-        case .loaded: "无待支付"
-        }
     }
 
     private func summaryButton(_ label: String, value: String, symbol: String, destination: MenuBarTab, detail: String? = nil, rowID: String? = nil) -> some View {

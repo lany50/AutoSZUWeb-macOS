@@ -39,12 +39,12 @@ struct MyReservationsTabView: View {
                 ContentUnavailableView("预约记录未完整载入", systemImage: "calendar.badge.exclamationmark",
                     description: Text("请查看上方提示。恢复连接或登录后可以重新加载。"))
             } else {
-                ContentUnavailableView("暂无图书馆或体育场馆预约", systemImage: "calendar", description: Text("预约成功后，可以在这里支付、查看时间或管理到场提醒。"))
+                ContentUnavailableView("暂无预约", systemImage: "calendar", description: Text("预约成功后，可以在这里支付、查看时间或管理到场提醒。"))
             }
             Divider()
             HStack(spacing: 8) {
                 Image(systemName: "building.2").foregroundStyle(.secondary).accessibilityHidden(true)
-                Text("学生社区空间的预约记录由学校页面提供。")
+                Text("打开学校记录核对社区账号后，已同步的社区预约也会显示在这里。")
                     .font(SZUTheme.supporting).foregroundStyle(SZUTheme.supportingText).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 4)
                 Button("查看记录", action: onOpenCommunityRecords)
@@ -100,7 +100,7 @@ struct MyReservationsTabView: View {
 
     private func info(_ item: MyReservationItem, stale: Bool) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            Label(item.title, systemImage: item.system == .library ? "books.vertical" : "sportscourt")
+            Label(item.title, systemImage: item.system.symbol)
                 .font(SZUTheme.itemTitle)
             Text([item.dateText, item.timeRange].filter { !$0.isEmpty }.joined(separator: "  "))
                 .font(SZUTheme.reading.weight(.semibold)).monospacedDigit()
@@ -114,21 +114,29 @@ struct MyReservationsTabView: View {
     private func rowActions(_ item: MyReservationItem, stale: Bool) -> some View {
         HStack(spacing: 8) {
             if item.status == .pendingPayment, let id = item.paymentOrderID {
-                Button("支付") { onPayOrder(id) }.disabled(stale || item.isMockData || manager.isRefreshingReservations)
+                Button("支付") { onPayOrder(id) }.disabled(!manager.canPaySportsOrder(item))
                     .buttonStyle(.borderedProminent)
                     .help(item.isMockData ? "示例订单不会发起支付" : "核对这笔订单并打开学校支付页")
                     .accessibilityLabel("支付\(item.title)，\(item.dateText) \(item.timeRange)")
             }
             if item.status == .upcoming, let start = item.startDate, start > Date().addingTimeInterval(15 * 60) {
                 let enabled = manager.reminderEnabled(for: item)
+                let pending = stale || manager.myReservationsState.isLoading
+                let reminderHelp = !manager.settings.remindersEnabled ? "在设置中开启到场提醒" :
+                    pending ? (enabled ? "提醒偏好已开启。学校记录待核对，点击可关闭此条提醒。" : "开启此条提醒偏好，学校核实预约后才安排新通知。") :
+                    (enabled ? "关闭此预约的到场提醒" : "提前 15 分钟提醒")
                 Button {
                     Task { await manager.setItemReminder(!enabled, for: item) }
-                } label: { Image(systemName: enabled ? "bell.fill" : "bell.slash") }
-                .help(manager.settings.remindersEnabled ? (enabled ? "关闭此预约的到场提醒" : "提前 15 分钟提醒") : "在设置中开启到场提醒")
-                .accessibilityLabel(enabled ? "关闭此预约的到场提醒" : "开启此预约的到场提醒")
+                } label: {
+                    if enabled && pending { Label("提醒待核对", systemImage: "bell") }
+                    else { Image(systemName: enabled ? "bell.fill" : "bell.slash") }
+                }
+                .help(reminderHelp)
+                .accessibilityLabel(reminderHelp)
                 .disabled(!manager.settings.remindersEnabled || item.isMockData)
             }
             Button {
+                if item.system == .community { onOpenCommunityRecords(); return }
                 onOpenPortal(ReservationPortalTarget(systemTitle: "\(item.system.rawValue) · 我的预约",
                     url: item.officialURL, selectionSummary: "\(item.title) · \(item.dateText) \(item.timeRange)",
                     isMockTarget: item.isMockData))

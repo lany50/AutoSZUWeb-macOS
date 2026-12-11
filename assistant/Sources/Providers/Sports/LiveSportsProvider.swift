@@ -257,6 +257,7 @@ public final class LiveSportsProvider: SportsProviderProtocol, Sendable {
     }
 
     public func fetchMyReservations() async throws -> [MyReservationItem] {
+        let expectedAccount = await identityReader()?.userId
         let url = try endpointURL("modules/myBooking/myBookingInfo.do")
         let data = try await performFormPOST(url: url, params: ["pageNumber": "1", "pageSize": "50"])
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -296,6 +297,10 @@ public final class LiveSportsProvider: SportsProviderProtocol, Sendable {
                 status: status,
                 priceText: price,
                 paymentOrderID: Self.stringValue(row["WID"]),
+                bookingResourceID: expectedAccount?.isEmpty == false && Self.stringValue(row["YYRGH"]) == expectedAccount &&
+                    Self.stringValue(row["WID"])?.isEmpty == false &&
+                    ((sfzf == "0" && verifyType == "YY_WZF") || (sfzf == "1" && verifyType == "YY_CG"))
+                    ? Self.stringValue(row["CDWID"]) : nil,
                 officialURL: SportsVenueSlot.myBookingURL,
                 isMockData: false
             )
@@ -334,11 +339,9 @@ public final class LiveSportsProvider: SportsProviderProtocol, Sendable {
         ]
 
         let url = try endpointURL("sportVenue/insertVenueBookingInfo.do")
-        let data = try await performFormPOST(url: url, params: params)
-        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw ProviderError.parseError("预约提交响应解析失败")
-        }
-        let code = Self.stringValue(root["code"])
+        let data = try await BookingReceiptError.read { try await performFormPOST(url: url, params: params) }
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let code = Self.stringValue(root["code"]), !code.isEmpty else { throw BookingReceiptError.missing }
         if code == "0" {
             return BookingSubmitResult(
                 message: "预约成功：\(slot.venueName) \(slot.courtNumber)（\(slot.dateText) \(slot.timeRange)）",
@@ -347,7 +350,7 @@ public final class LiveSportsProvider: SportsProviderProtocol, Sendable {
                 sportsOrderWID: Self.stringValue((root["data"] as? [String: Any])?["WID"] ?? root["WID"])
             )
         }
-        let msg = Self.stringValue(root["msg"]) ?? "预约未能提交（code \(code ?? "未知")）"
+        let msg = Self.stringValue(root["msg"]) ?? "预约未能提交（code \(code)）"
         throw ProviderError.serverError(code: code, message: msg)
     }
 

@@ -194,6 +194,38 @@ final class ReservationManagerTests: XCTestCase {
     }
 
     @MainActor
+    func testTemporaryLibraryErrorsKeepLastSessionAndReadOnlySchedule() async throws {
+        let suite = "szu.test.library-network." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let auth = makeIsolatedAuthManager(suiteName: suite, defaults: defaults)
+        try auth.saveCredentials(.init(campusCardNumber: "fixture", studentId: "student", password: "demo"))
+        auth.saveLibrarySession(token: "current", accountHint: "示例", accNo: 7)
+        let settings = SettingsStore(defaults: defaults)
+        settings.autoLoginEnabled = true
+        let login = CountingAutoLoginStub(libraryResult: .failed("意外重登"), sportsResult: .failed("意外重登"))
+        let provider = IntermittentLibrary()
+        let manager = ReservationManager(libraryProvider: provider, sportsProvider: MockSportsProvider { .normal },
+            settings: settings, networkMonitor: NetworkMonitor(), authManager: auth,
+            cacheManager: CacheManager(directoryURL: tempCacheDir), autoLoginService: login)
+        await manager.refreshLibrary()
+        for error in [ProviderError.networkUnavailable("断网"), .serverError(code: "503", message: "服务维护"), .parseError("无效响应")] {
+            await provider.set(error)
+            await manager.refreshLibrary()
+            XCTAssertEqual(manager.libraryState.errorKind, error.kind)
+            XCTAssertNotNil(manager.libraryState.payload)
+            XCTAssertNotNil(manager.libraryState.lastUpdatedAt)
+            XCTAssertFalse(manager.libraryCanSubmit)
+            XCTAssertEqual(auth.libraryAuthStatus, .signedIn(accountHint: "示例"))
+        }
+        await provider.set(nil)
+        await manager.refreshLibrary()
+        XCTAssertTrue(manager.libraryCanSubmit)
+        XCTAssertEqual(auth.readLibraryToken(), "current")
+        XCTAssertEqual(login.libraryCallCount, 0)
+    }
+
+    @MainActor
     func testSilentAutoReloginRecoversOnFirstAuthExpired() async throws {
         let suiteName = "com.szu.tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
@@ -271,5 +303,19 @@ private final class FailOnceLibraryProvider: LibraryProviderProtocol, @unchecked
     func fetchMyReservations() async throws -> [MyReservationItem] { [] }
     func submitReservation(_ request: LibraryBookingRequest) async throws -> BookingSubmitResult {
         BookingSubmitResult(message: "ok")
+    }
+}
+
+private actor IntermittentLibrary: LibraryProviderProtocol {
+    nonisolated let sourceKind: DataSourceKind = .live
+    private var error: ProviderError?
+    func set(_ error: ProviderError?) { self.error = error }
+    func fetchSchedule(campus: Campus, date: Date, categoryId: Int?) async throws -> LibraryScheduleSnapshot {
+        if let error { throw error }
+        return .init(campus: campus, date: date, categories: [], cabins: [], isMockData: false)
+    }
+    func fetchMyReservations() async throws -> [MyReservationItem] { [] }
+    func submitReservation(_ request: LibraryBookingRequest) async throws -> BookingSubmitResult {
+        XCTFail("此测试只读"); throw ProviderError.parseError("unexpected")
     }
 }

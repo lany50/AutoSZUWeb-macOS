@@ -101,8 +101,11 @@ enum CommunityPortal {
                 try? await WKWebsiteDataStore.remove(forIdentifier: id)
             }
         }
-        for key in [CommunityPortalLogin.profileKey, CommunityPortalLogin.ownerKey, CommunityPortalLogin.passwordAttemptedKey] {
+        for key in [CommunityPortalLogin.historyEnabledKey, CommunityPortalLogin.profileKey, CommunityPortalLogin.ownerKey, CommunityPortalLogin.passwordAttemptedKey] {
             defaults.removeObject(forKey: key)
+        }
+        if let session = SZUAppDelegate.session, session.defaults === defaults {
+            session.manager.forgetCommunityHistory()
         }
     }
 }
@@ -274,7 +277,17 @@ private final class CommunityPortalBrowser: NSObject, ObservableObject, WKNaviga
                 await beginLogin(automatic: true)
                 return
             }
-            if state == .matched { session.defaults.removeObject(forKey: CommunityPortalLogin.passwordAttemptedKey) }
+            if state == .matched {
+                session.defaults.removeObject(forKey: CommunityPortalLogin.passwordAttemptedKey)
+                let firstMatch = !session.defaults.bool(forKey: CommunityPortalLogin.historyEnabledKey)
+                session.defaults.set(true, forKey: CommunityPortalLogin.historyEnabledKey)
+                if firstMatch || url == CommunityPortalDestination.history.url {
+                    Task { await manager.refreshMyReservations() }
+                }
+            } else if state == .differentAccount || state == .guest {
+                session.defaults.removeObject(forKey: CommunityPortalLogin.historyEnabledKey)
+                manager.forgetCommunityHistory()
+            }
             if state == .guest && !manager.settings.autoLoginEnabled { account = .disabled }
             else { account = state }
             // Leave manual booking to a signed-in visitor with no local identity. For saved accounts

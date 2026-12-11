@@ -53,11 +53,14 @@ enum LoginCoordinator {
 
     static func presentSportsPayment(manager: ReservationManager, orderID: String, onChooseOrder: @escaping () -> Void) {
         guard !preparingPayment, !PaymentWindowController.shared.focusIfOpen(orderID: orderID) else { return }
+        let owner = manager.currentPaymentOwner
         preparingPayment = true
         Task { @MainActor in
             defer { preparingPayment = false }
+            guard owner != nil, manager.currentPaymentOwner == owner else { return }
             do {
                 let context = try await manager.preparePayment(orderID: orderID)
+                guard manager.currentPaymentOwner == owner, context.owner == owner else { return }
                 PaymentWindowController.shared.present(
                     order: context.order,
                     quote: context.quote,
@@ -68,10 +71,12 @@ enum LoginCoordinator {
                     Task { await manager.finishPaymentFlow(orderID: context.order.id, owner: context.owner, state: state) }
                 }
             } catch SportsPaymentError.noUnpaidOrder {
+                guard manager.currentPaymentOwner == owner else { return }
                 manager.notePaymentError(SportsPaymentError.noUnpaidOrder)
                 onChooseOrder()
                 await manager.refreshMyReservations()
             } catch {
+                guard manager.currentPaymentOwner == owner else { return }
                 manager.notePaymentError(error)
             }
         }

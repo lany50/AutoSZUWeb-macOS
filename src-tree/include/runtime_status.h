@@ -1,7 +1,6 @@
 #pragma once
 
-// 嵌入宿主 App 时，把常驻循环的运行状态周期性写入 data 目录下的
-// runtime-status.json（0600），供宿主读取实时状态。只在嵌入模式启用。
+// 嵌入模式下，状态变化时发布 runtime-status.json（0600）；无变化时每 30 秒更新心跳。
 namespace RuntimeStatus
 {
     // 启动状态发布线程（幂等）。第一次调用后持续运行到进程退出。

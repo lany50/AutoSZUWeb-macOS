@@ -232,6 +232,90 @@ final class SportsAndBookingTests: XCTestCase {
         XCTAssertEqual(payload["resvEndTime"] as? String, "2026-12-10 16:00:00")
     }
 
+    func testLostPostResponseFromBothSchoolsIsIndeterminateButLocalValidationIsDefinite() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [SportsStubURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        SportsStubURLProtocol.handler = { _ in throw URLError(.timedOut) }
+        let sports = LiveSportsProvider(session: session,
+            identityReader: { SportsUserIdentity(userId: "fixture", userName: "") }, cookieHeaderProvider: { _ in nil })
+        let slot = SportsVenueSlot(id: "fixture", campus: .yuehai, sportType: "羽毛球", venueName: "测试馆", courtNumber: "1",
+            bookingMode: .package, dateText: "2099-01-01", timeRange: "14:00-15:00", status: .available, priceText: nil, courtWID: "court")
+        do { _ = try await sports.submitReservation(slot: slot); XCTFail("Lost response must be checked") }
+        catch BookingReceiptError.missing {}
+        let library = LiveLibraryProvider(session: session, tokenReader: { "fixture" }, accNoReader: { 123 },
+            useOffCampusProxyResolver: { false }, cookieHeaderProvider: { _ in nil })
+        let req = LibraryBookingRequest(devId: 7, cabinName: "测试舱", floor: "1", date: Date(), startTime: "14:00", endTime: "15:00")
+        do { _ = try await library.submitReservation(req); XCTFail("Lost response must be checked") }
+        catch BookingReceiptError.missing {}
+        let noAccount = LiveLibraryProvider(session: session, tokenReader: { nil }, accNoReader: { nil },
+            useOffCampusProxyResolver: { false }, cookieHeaderProvider: { _ in nil })
+        do { _ = try await noAccount.submitReservation(req); XCTFail("Local preflight must fail") }
+        catch is ProviderError {} // the actual booking request was never sent
+
+        SportsStubURLProtocol.handler = { request in
+            let url = try XCTUnwrap(request.url)
+            return (HTTPURLResponse(url: url, statusCode: 503, httpVersion: nil,
+                headerFields: ["Content-Type": "text/html"])!, Data("<html>Maintenance</html>".utf8))
+        }
+        do { _ = try await sports.submitReservation(slot: slot); XCTFail("An HTML 503 cannot prove rejection") }
+        catch BookingReceiptError.missing {}
+        do { _ = try await library.submitReservation(req); XCTFail("An HTML 503 cannot prove rejection") }
+        catch BookingReceiptError.missing {}
+
+        SportsStubURLProtocol.handler = { request in
+            let url = try XCTUnwrap(request.url)
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"])!, Data(#"{"msg":"缺少业务返回码"}"#.utf8))
+        }
+        do { _ = try await sports.submitReservation(slot: slot); XCTFail("Missing receipt code is indeterminate") }
+        catch BookingReceiptError.missing {}
+    }
+
+    func testExactCourtAndTimeCannotConfirmSchoolOrderForDifferentOrMissingAccount() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [SportsStubURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let day = "2099-01-01", time = "14:00-15:00"
+        SportsStubURLProtocol.handler = { request in
+            let url = try XCTUnwrap(request.url)
+            let owners = ["other", "", "fixture"]
+            let data: Data
+            if url.path.hasSuffix("myBookingInfo.do") {
+                let rows: [[String: String]] = owners.enumerated().map { index, owner in
+                    var row = ["WID": "order-\(index)", "CDWID": "7", "SFZF": "0", "VERIFY_TYPE": "YY_WZF",
+                               "CDMC": "1号场", "YYRQ": day, "KYYSJD": time]
+                    if !owner.isEmpty { row["YYRGH"] = owner }
+                    return row
+                }
+                data = try JSONSerialization.data(withJSONObject: ["datas": ["myBookingInfo": ["rows": rows]]])
+            } else {
+                let rows: [[String: Any]] = owners.enumerated().map { index, owner in
+                    var row: [String: Any] = ["uuid": "order-\(index)", "resvStatus": 2,
+                        "resvBeginTime": "\(day) 14:00:00", "resvEndTime": "\(day) 15:00:00",
+                        "resvDevInfoList": [["devId": "7", "devName": "1号舱"]]]
+                    if !owner.isEmpty { row["appAccNo"] = owner == "fixture" ? "123" : "456" }
+                    return row
+                }
+                data = try JSONSerialization.data(withJSONObject: ["code": 0, "data": rows])
+            }
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, data)
+        }
+        let sports = LiveSportsProvider(session: session,
+            identityReader: { SportsUserIdentity(userId: "fixture", userName: "") }, cookieHeaderProvider: { _ in nil })
+        let library = LiveLibraryProvider(session: session, tokenReader: { "fixture" }, accNoReader: { 123 },
+            useOffCampusProxyResolver: { false }, cookieHeaderProvider: { _ in nil })
+        for (system, rows) in [(ReservationSystemKind.sports, try await sports.fetchMyReservations()),
+                               (.library, try await library.fetchMyReservations())] {
+            let reportDay = try XCTUnwrap(rows.first?.dateText)
+            let key = BookingReceiptKey(owner: "opaque-local-owner", system: system, resource: "7", date: reportDay, time: time)
+            XCTAssertEqual(rows.count, 3, "Normal history remains usable even when ownership cannot confirm this submission")
+            XCTAssertEqual(rows.filter(key.matches).map(\.id), ["order-2"])
+        }
+    }
+
     func testLibraryTimePickerCapsAtThreeHoursAndDefaultsToTwoHours() {
         let slot = LibraryTimeSlot(id: "s1", startTime: "10:00", endTime: "16:00", status: .available)
         let ends = LibraryTimePickerHelper.endOptions(for: "10:00", in: slot)

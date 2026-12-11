@@ -196,6 +196,35 @@ final class LibraryLiveParserTests: XCTestCase {
         XCTAssertEqual(SZUDateFormatting.ymdString(from: decoded.b.date), "2026-12-09")
     }
 
+    func testSessionCheckNeedsExplicitEvidenceOfExpiry() async {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubURLProtocol.self]
+        let provider = LiveLibraryProvider(session: URLSession(configuration: config), tokenReader: { "fixture" },
+            useOffCampusProxyResolver: { false }, cookieHeaderProvider: { _ in nil })
+        let responses: [(Int, String, String, SessionAuthStatus?)] = [
+            (503, "text/html", "<html>维护</html>", nil),
+            (200, "text/html", "<html>请先连接校园网</html>", nil),
+            (302, "text/plain", "", nil),
+            (200, "application/json", #"{"code":0,"data":null}"#, nil),
+            (200, "application/json", #"{"code":1005,"data":null}"#, nil),
+            (401, "text/plain", "", .expired),
+            (200, "application/json", #"{"code":300,"data":null}"#, .expired),
+            (200, "application/json", #"{"code":0,"data":{"trueName":"示例","accNo":7}}"#, .signedIn(accountHint: "示例"))
+        ]
+        for (code, type, body, expected) in responses {
+            StubURLProtocol.handler = { request in
+                (HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: nil,
+                                 headerFields: ["Content-Type": type])!, Data(body.utf8))
+            }
+            let result = await provider.verifySession()
+            XCTAssertEqual(result, expected, "HTTP \(code), \(body)")
+        }
+        StubURLProtocol.handler = { _ in throw URLError(.timedOut) }
+        let timedOut = await provider.verifySession()
+        XCTAssertNil(timedOut)
+        StubURLProtocol.handler = nil
+    }
+
     func testLiveLibraryProviderThrowsAuthExpiredOnCode300() async {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [StubURLProtocol.self]

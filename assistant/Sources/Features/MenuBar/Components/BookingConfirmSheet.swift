@@ -137,14 +137,15 @@ struct LibraryBookingDetail: View {
     let enabled: Bool
     let submitting: Bool
     let submit: (LibraryBookingRequest) -> Void
+    let manager: ReservationManager
     let official: () -> Void
     let close: () -> Void
     @Binding var draft: LibraryTimeDraft?
 
     init(selection: LibraryBookingSelection, draft: Binding<LibraryTimeDraft?>, minutes: Int, enabled: Bool, submitting: Bool,
-         submit: @escaping (LibraryBookingRequest) -> Void, official: @escaping () -> Void, close: @escaping () -> Void) {
+         manager: ReservationManager, submit: @escaping (LibraryBookingRequest) -> Void, official: @escaping () -> Void, close: @escaping () -> Void) {
         self.selection = selection; _draft = draft; self.minutes = minutes; self.enabled = enabled; self.submitting = submitting
-        self.submit = submit; self.official = official; self.close = close
+        self.manager = manager; self.submit = submit; self.official = official; self.close = close
     }
 
     private var start: String {
@@ -186,17 +187,44 @@ struct LibraryBookingDetail: View {
                         draft = .init(selectionID: selection.id, start: start, end: value)
                     })) { ForEach(options, id: \.self) { Text($0) } }
                 }.controlSize(.regular)
-                Button(submitting ? "正在预约…" : "预约 \(start)–\(end)") {
-                    guard let devId = Int(cabin.id) else { return }
-                    submit(LibraryBookingRequest(devId: devId, cabinName: cabin.name, floor: cabin.floor,
-                                                 date: selection.date, startTime: start, endTime: end))
-                }.buttonStyle(.borderedProminent).controlSize(.large).disabled(!enabled || !options.contains(end) || Int(cabin.id) == nil)
+                if let id = Int(cabin.id) {
+                    let request = LibraryBookingRequest(devId: id, cabinName: cabin.name, floor: cabin.floor,
+                        date: selection.date, startTime: start, endTime: end)
+                    let key = manager.receiptKey(for: request)
+                    if manager.isBookingProtected(key), !submitting {
+                        PendingReceiptActions(confirmed: manager.receiptWasConfirmed(key), check: { Task { await manager.checkPendingReceipt(key) } }, allowNew: { manager.allowNewBooking(afterChecking: key) })
+                    } else {
+                        Button(submitting ? "正在处理…" : "预约 \(start)–\(end)") { submit(request) }
+                            .buttonStyle(.borderedProminent).controlSize(.large).disabled(!enabled || !options.contains(end))
+                    }
+                }
             } else if let n = cabin.minimumParticipants, n > 1 {
                 Text("此空间至少需要 \(n) 人，请在官网添加同行人。").font(.callout)
             } else {
                 Text(slot.note ?? slot.status.displayName).font(.callout)
             }
             Button("在官网查看", action: official).buttonStyle(.link)
+        }
+    }
+}
+
+struct PendingReceiptActions: View {
+    let confirmed: Bool
+    let check: () -> Void
+    let allowNew: () -> Void
+    @State private var confirm = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(confirmed ? "学校此前已确认这个时段的预约。重新核对只读取预约记录。" : "上次提交未收到回执。重新核对只读取学校记录。").font(.callout)
+            Button("重新核对此时段", action: check).buttonStyle(.borderedProminent)
+            Button("已在官网核对，解除重复提交保护…") { confirm = true }.buttonStyle(.link)
+        }
+        .alert("已确认学校没有这笔预约？", isPresented: $confirm) {
+            Button("保留保护", role: .cancel) {}
+            Button("允许重新预约", action: allowNew)
+        } message: {
+            Text("解除后需要再次点击预约才会提交。如果官网仍未更新，请稍后核对。")
         }
     }
 }

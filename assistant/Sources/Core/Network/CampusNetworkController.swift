@@ -2,6 +2,49 @@ import Darwin
 import Foundation
 import Observation
 
+/// The engine replaces its JSON file atomically. A stat is enough to skip decoding unchanged bytes.
+struct CampusHeartbeatReader {
+    private struct FileStamp: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let seconds: Int
+        let nanoseconds: Int
+
+        init?(_ file: URL) {
+            var info = stat()
+            guard lstat(file.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+            (device, inode, size) = (info.st_dev, info.st_ino, info.st_size)
+            (seconds, nanoseconds) = (info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec)
+        }
+    }
+    private var stamp: FileStamp?
+    private var pid: Int32?
+
+    mutating func poll(_ file: URL, residentPID: Int32, previous: CampusNetworkSnapshot, now: Date,
+                       read: (URL) throws -> Data = { try Data(contentsOf: $0) }) -> CampusNetworkSnapshot {
+        var candidate = previous
+        if pid != residentPID {
+            pid = residentPID
+            stamp = nil
+            if previous.pid != residentPID { candidate = CampusNetworkSnapshot() }
+        }
+        if let current = FileStamp(file) {
+            if current != stamp, let data = try? read(file) {
+                stamp = current
+                if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    let decoded = CampusNetworkSnapshot(json: json)
+                    if decoded.pid == residentPID, decoded.updatedAt != nil { candidate = decoded }
+                }
+            }
+        } else {
+            stamp = nil
+        }
+        // No rewrite, an unreadable heartbeat or an obsolete PID never extends the last verified time.
+        return candidate.displaySnapshot(at: now)
+    }
+}
+
 /// 校园网认证内核（AutoSZUWeb）的宿主侧控制器。
 ///
 /// 内核以内嵌模式（`AUTOSZUWEB_EMBEDDED=1`）常驻运行：不创建自己的菜单栏图标、
@@ -9,7 +52,7 @@ import Observation
 /// `~/Library/Application Support/AutoSZUWeb/runtime-status.json`。本控制器负责：
 ///
 /// - 首次运行把随包的认证内核安装到 App Support 的独立目录；
-/// - 拉起内核、按 2 秒节奏读取状态、内核异常退出时自动重启；
+/// - 每 2 秒检查文件元数据与进程，只在状态变化时读取正文，内核异常退出时自动重启；
 /// - 通过内核自带的 `--cli` 接口执行认证、诊断、改账号密码、看事件；
 /// - 退出时回收自己拉起的那个内核进程。
 ///
@@ -45,6 +88,7 @@ public final class CampusNetworkController {
     // MARK: - 内部状态
 
     private var resident: Process?
+    @ObservationIgnored private var heartbeatReader = CampusHeartbeatReader()
     private var pollTask: Task<Void, Never>?
     private var lastLaunchAttempt = Date.distantPast
     private var wantsEngine = false
@@ -248,6 +292,9 @@ public final class CampusNetworkController {
 
         do {
             try process.run()
+            heartbeatReader = CampusHeartbeatReader()
+            if snapshot != CampusNetworkSnapshot() { snapshot = CampusNetworkSnapshot() }
+            if !engineVersion.isEmpty { engineVersion = "" }
             resident = process
             isEngineRunning = true
             lastError = nil
@@ -270,20 +317,15 @@ public final class CampusNetworkController {
     private func refreshFromDisk() {
         guard !isFixture, !AppRuntime.isIsolated else { return }
         guard let resident, resident.isRunning else {
-            isEngineRunning = false
-            snapshot = CampusNetworkSnapshot()
+            if isEngineRunning { isEngineRunning = false }
+            if snapshot != CampusNetworkSnapshot() { snapshot = CampusNetworkSnapshot() }
+            if !engineVersion.isEmpty { engineVersion = "" }
             return
         }
-        isEngineRunning = true
-        if let data = try? Data(contentsOf: statusFile),
-           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            let decoded = CampusNetworkSnapshot(json: object)
-            if decoded.pid == resident.processIdentifier, decoded.updatedAt != nil {
-                snapshot = decoded.displaySnapshot(at: Date())
-                engineVersion = decoded.version
-            }
-        }
-        snapshot = snapshot.displaySnapshot(at: Date())
+        if !isEngineRunning { isEngineRunning = true }
+        let next = heartbeatReader.poll(statusFile, residentPID: resident.processIdentifier, previous: snapshot, now: Date())
+        if next != snapshot { snapshot = next }
+        if next.version != engineVersion { engineVersion = next.version }
     }
 
     // MARK: - 配置摘要

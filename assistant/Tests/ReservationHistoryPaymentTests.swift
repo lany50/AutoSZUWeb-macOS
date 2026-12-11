@@ -4,24 +4,34 @@ import XCTest
 private func historyItem(_ id: String, source: ReservationSystemKind = .sports, status: ReservationRecordStatus = .upcoming,
                          date: String = "2099-09-09") -> MyReservationItem {
     MyReservationItem(id: id, system: source, title: id, location: "示例场馆", dateText: date, timeRange: "13:00-14:00",
-        status: status, officialURL: URL(string: "https://example.invalid")!, isMockData: false)
+        status: status, paymentOrderID: status == .pendingPayment ? id : nil,
+        officialURL: URL(string: "https://example.invalid")!, isMockData: false)
 }
 
 private actor HistorySports: SportsProviderProtocol {
     nonisolated let sourceKind: DataSourceKind = .live
     private var result: Result<[MyReservationItem], ProviderError> = .success([])
+    private(set) var historyReads = 0
     func set(_ result: Result<[MyReservationItem], ProviderError>) { self.result = result }
-    func fetchMyReservations() async throws -> [MyReservationItem] { try result.get() }
+    func fetchMyReservations() async throws -> [MyReservationItem] {
+        historyReads += 1
+        return try result.get()
+    }
     func fetchSchedule(campus: Campus, date: Date, sportType: String?, bookingMode: SportsBookingMode,
-                       selectedTimeRange: String?) async throws -> SportsScheduleSnapshot { throw ProviderError.parseError("fixture") }
+                       selectedTimeRange: String?) async throws -> SportsScheduleSnapshot {
+        try await MockSportsProvider().fetchSchedule(campus: campus, date: date, sportType: sportType,
+            bookingMode: bookingMode, selectedTimeRange: selectedTimeRange)
+    }
     func submitReservation(slot: SportsVenueSlot) async throws -> BookingSubmitResult { throw ProviderError.parseError("fixture") }
 }
 
 private actor FixturePayment: SportsPaymentProviding {
     var ids: [String] = ["first", "chosen"]
     var quoted: [String] = []
+    private(set) var verificationReads = 0
     func unpaidOrders() async throws -> [SportsUnpaidOrder] {
-        ids.map { SportsUnpaidOrder(id: $0, dhid: "D-" + $0, sportName: "同项目", venueName: "同场馆", courtName: "1",
+        verificationReads += 1
+        return ids.map { SportsUnpaidOrder(id: $0, dhid: "D-" + $0, sportName: "同项目", venueName: "同场馆", courtName: "1",
             timeRange: "08:00-09:00", submittedAt: "", verifyType: "YY_WZF") }
     }
     func quote(for order: SportsUnpaidOrder) async throws -> SportsPaymentQuote {
@@ -115,6 +125,59 @@ final class ReservationHistoryPaymentTests: XCTestCase {
         XCTAssertNil(manager.paymentStatusMessage)
     }
 
+    func testFullRefreshReadsSportsOrdersOnceAndPaymentIndependentlyRechecksWID() async throws {
+        let env = FixtureEnvironment()
+        defer { env.clean() }
+        let sports = HistorySports(), payment = FixturePayment()
+        let manager = env.manager(sports: sports, payment: payment)
+        env.auth.saveSportsSession(identity: .init(userId: "test-A", userName: "A"))
+        let pending = historyItem("chosen", status: .pendingPayment)
+        await sports.set(.success([pending, historyItem("old", status: .cancelled)]))
+
+        await manager.refreshAll()
+        let reads = await sports.historyReads, verifications = await payment.verificationReads
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(verifications, 0)
+        XCTAssertEqual(manager.sportsPaymentSummary, "1 笔待处理")
+        XCTAssertEqual(manager.unpaidSportsOrders, [pending])
+        XCTAssertTrue(manager.canPaySportsOrder(pending))
+
+        let context = try await manager.preparePayment(orderID: "chosen")
+        let checks = await payment.verificationReads
+        XCTAssertEqual(checks, 1)
+        XCTAssertEqual(context.order.id, "chosen")
+        // The verification fixture also returned "first". It must not overwrite display history.
+        XCTAssertEqual(manager.unpaidSportsOrders, [pending])
+    }
+
+    func testPendingCountMarksStaleAndHidesOldAccountOnFailedSwitch() async {
+        let env = FixtureEnvironment()
+        defer { env.clean() }
+        let sports = HistorySports(), payment = FixturePayment()
+        let manager = env.manager(sports: sports, payment: payment,
+            library: MockLibraryProvider(simulationProvider: { .serverError }))
+        let order = historyItem("A-order", status: .pendingPayment)
+        env.auth.saveSportsSession(identity: .init(userId: "test-A", userName: "A"))
+        await sports.set(.success([order]))
+        await manager.refreshMyReservations()
+        // A failing library source does not make current sports orders stale.
+        XCTAssertTrue(manager.staleReservationSources.contains(.library))
+        XCTAssertEqual(manager.sportsPaymentSummary, "1 笔待处理")
+        await sports.set(.failure(.networkUnavailable("offline")))
+        await manager.refreshMyReservations()
+        XCTAssertEqual(manager.unpaidSportsOrders, [order])
+        XCTAssertEqual(manager.sportsPaymentSummary, "上次 1 笔 · 待核对")
+        XCTAssertFalse(manager.canPaySportsOrder(order))
+
+        env.auth.saveSportsSession(identity: .init(userId: "test-B", userName: "B"))
+        await manager.refreshMyReservations()
+        XCTAssertTrue(manager.unpaidSportsOrders.isEmpty)
+        XCTAssertEqual(manager.sportsPaymentSummary, "状态待核对")
+        await sports.set(.success([]))
+        await manager.refreshMyReservations()
+        XCTAssertEqual(manager.sportsPaymentSummary, "无待支付")
+    }
+
     func testPartialFailureKeepsOwnCacheAcrossLaunchAndNeverShowsDifferentAccount() async {
         let env = FixtureEnvironment()
         defer { env.clean() }
@@ -150,8 +213,9 @@ private struct FixtureEnvironment {
         defaults = UserDefaults(suiteName: suite)!
         auth = AuthenticationManager(localStore: LocalSecretStore(directory: folder, namespace: "fixture"), defaults: defaults)
     }
-    func manager(sports: any SportsProviderProtocol, payment: any SportsPaymentProviding) -> ReservationManager {
-        ReservationManager(libraryProvider: MockLibraryProvider(), sportsProvider: sports, settings: SettingsStore(defaults: defaults),
+    func manager(sports: any SportsProviderProtocol, payment: any SportsPaymentProviding,
+                 library: any LibraryProviderProtocol = MockLibraryProvider()) -> ReservationManager {
+        ReservationManager(libraryProvider: library, sportsProvider: sports, settings: SettingsStore(defaults: defaults),
             networkMonitor: NetworkMonitor(), authManager: auth, cacheManager: CacheManager(directoryURL: folder),
             notificationManager: NotificationManager(defaults: defaults), paymentService: payment)
     }

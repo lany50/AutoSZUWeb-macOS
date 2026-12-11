@@ -184,6 +184,15 @@ public final class AuthenticationManager {
         credentialIssue = nil
     }
 
+    /// Only a saved account that has matched inside its own school browser can sync records.
+    var communityHistoryProfile: (id: UUID, accounts: [String], owner: String)? {
+        guard defaults.bool(forKey: CommunityPortalLogin.historyEnabledKey),
+              let idText = defaults.string(forKey: CommunityPortalLogin.profileKey), let id = UUID(uuidString: idText),
+              let credentials = readCredentials(), let owner = CommunityPortalLogin.owner(credentials),
+              defaults.string(forKey: CommunityPortalLogin.ownerKey) == owner else { return nil }
+        return (id, CommunityPortalLogin.expectedAccounts(credentials), owner + "-" + id.uuidString)
+    }
+
     // MARK: - Library Session
 
     public func readLibraryToken() -> String? {

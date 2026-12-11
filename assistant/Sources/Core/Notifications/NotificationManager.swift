@@ -2,7 +2,7 @@ import Foundation
 import Observation
 import UserNotifications
 
-/// Schedules local macOS reminders 15 minutes before upcoming Library & Sports reservations.
+/// Schedules local macOS reminders 15 minutes before confirmed upcoming reservations.
 @MainActor
 @Observable
 public final class NotificationManager {
@@ -13,6 +13,15 @@ public final class NotificationManager {
     private var mutedIDs: Set<String>
     private let defaults: UserDefaults?
     private var revision = 0
+    /// Optional observation point for an isolated host; production does not retain sync inputs.
+    struct SyncInput {
+        let items: [MyReservationItem]
+        let owners: [ReservationSystemKind: String]
+        let authoritative: Set<ReservationSystemKind>
+        let muted: Set<String>
+        let enabled: Bool
+    }
+    @ObservationIgnored var observeSync: ((SyncInput) -> Void)?
 
     public init(defaults: UserDefaults? = nil) {
         self.defaults = defaults ?? (AppRuntime.isIsolated ? nil : .standard)
@@ -36,16 +45,28 @@ public final class NotificationManager {
     /// IDs owned by a failed source and current account remain scheduled.
     /// Pre-v2 IDs cannot be assigned to one source, so migrate them only after both sources answer.
     static func obsoleteIDs(existing: [String], owners: [ReservationSystemKind: String],
-                            authoritative: Set<ReservationSystemKind>, desired: Set<String>, enabled: Bool) -> [String] {
+                            authoritative: Set<ReservationSystemKind>, desired: Set<String>, enabled: Bool,
+                            muted: Set<String> = []) -> [String] {
         existing.filter { id in
             guard id.hasPrefix(reminderPrefix) else { return false }
             guard enabled else { return true }
+            // An explicit per-order opt-out can cancel its own ID even while its school source is offline.
+            if muted.contains(id) { return true }
             for source in ReservationSystemKind.allCases where id.hasPrefix("\(reminderPrefix)v2.\(source.storageName).") {
                 guard let owner = owners[source], id.hasPrefix(scope(source, owner)) else { return true }
                 return authoritative.contains(source) && !desired.contains(id)
             }
-            return authoritative.count == ReservationSystemKind.allCases.count
+            return authoritative.isSuperset(of: [.library, .sports])
         }
+    }
+
+    func removeCommunityReminders(owner: String) async {
+        guard !AppRuntime.isIsolated, Bundle.main.bundleIdentifier != nil else { return }
+        revision += 1
+        let center = UNUserNotificationCenter.current()
+        let prefix = Self.scope(.community, owner)
+        let ids = await center.pendingNotificationRequests().map(\.identifier).filter { $0.hasPrefix(prefix) }
+        center.removePendingNotificationRequests(withIdentifiers: ids)
     }
 
     public func requestAuthorizationIfNeeded() async -> Bool {
@@ -70,6 +91,7 @@ public final class NotificationManager {
 
     func syncReminders(for items: [MyReservationItem], owners: [ReservationSystemKind: String],
                        authoritative: Set<ReservationSystemKind>, enabled: Bool, leadMinutes: Int = 15) async {
+        observeSync?(.init(items: items, owners: owners, authoritative: authoritative, muted: mutedIDs, enabled: enabled))
         guard !AppRuntime.isIsolated, Bundle.main.bundleIdentifier != nil else { return }
         revision += 1
         let thisRevision = revision
@@ -93,7 +115,7 @@ public final class NotificationManager {
         let pending = await center.pendingNotificationRequests()
         guard thisRevision == revision else { return }
         let obsolete = Self.obsoleteIDs(existing: pending.map(\.identifier), owners: owners,
-            authoritative: authoritative, desired: Set(requests.keys), enabled: enabled)
+            authoritative: authoritative, desired: Set(requests.keys), enabled: enabled, muted: mutedIDs)
         if !obsolete.isEmpty { center.removePendingNotificationRequests(withIdentifiers: obsolete) }
         guard !requests.isEmpty, await requestAuthorizationIfNeeded(), thisRevision == revision else { return }
         for request in requests.values {

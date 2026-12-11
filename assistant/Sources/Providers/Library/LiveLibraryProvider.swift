@@ -37,15 +37,17 @@ public final class LiveLibraryProvider: LibraryProviderProtocol, Sendable {
         self.cookieHeaderProvider = cookieHeaderProvider
     }
 
-    public func verifySession() async -> SessionAuthStatus {
+    /// A transport or format error gives no evidence that the saved session expired.
+    public func verifySession() async -> SessionAuthStatus? {
         let useProxy = await useOffCampusProxyResolver()
         let baseURL = useProxy ? Self.ezproxyBaseURL : Self.campusBaseURL
         guard let url = URL(string: "\(baseURL)/ic-web/auth/userInfo") else {
-            return .notSignedIn
+            return nil
         }
         do {
             let envelope: ICApiEnvelope<ICUserInfoDTO> = try await performRequest(url: url, method: "GET", body: nil, useProxy: useProxy)
-            if envelope.code == 0, let user = envelope.data {
+            if envelope.code == 0, let user = envelope.data,
+               (user.accNo ?? 0) > 0 || user.trueName?.isEmpty == false || user.logonName?.isEmpty == false {
                 if let accNo = user.accNo, accNo > 0 {
                     await accNoSaver(accNo)
                 }
@@ -56,9 +58,11 @@ public final class LiveLibraryProvider: LibraryProviderProtocol, Sendable {
                 let hasToken = await tokenReader() != nil
                 return hasToken ? .expired : .notSignedIn
             }
-            return .notSignedIn
-        } catch {
+            return nil
+        } catch ProviderError.authExpired {
             return (await tokenReader()) != nil ? .expired : .notSignedIn
+        } catch {
+            return nil
         }
     }
 
@@ -183,6 +187,7 @@ public final class LiveLibraryProvider: LibraryProviderProtocol, Sendable {
             throw ProviderError.parseError("预约记录 URL 无效")
         }
 
+        let expectedAccount = await accNoReader()
         let envelope: ICApiEnvelope<[ICMyReservationDTO]> = try await performRequest(
             url: url,
             method: "GET",
@@ -219,6 +224,9 @@ public final class LiveLibraryProvider: LibraryProviderProtocol, Sendable {
                 timeRange: timeRange,
                 status: Self.mapReservationStatus(dto.resvStatus ?? 0),
                 priceText: nil,
+                bookingResourceID: (expectedAccount ?? 0) > 0 && dto.appAccNo?.number == expectedAccount &&
+                    (dto.uuid?.isEmpty == false || dto.resvId != nil) && ((dto.resvStatus ?? 0) & 128) == 0
+                    ? dev?.devId.map(String.init) : nil,
                 officialURL: officialProfileURL,
                 isMockData: false
             )
@@ -275,12 +283,9 @@ public final class LiveLibraryProvider: LibraryProviderProtocol, Sendable {
             throw ProviderError.parseError("提交地址无效")
         }
         let bodyData = try JSONEncoder().encode(payload)
-        let envelope: ICApiEnvelope<ICEmptyDataDTO> = try await performRequest(
-            url: submitURL,
-            method: "POST",
-            body: bodyData,
-            useProxy: useProxy
-        )
+        let envelope: ICApiEnvelope<ICEmptyDataDTO> = try await BookingReceiptError.read {
+            try await performRequest(url: submitURL, method: "POST", body: bodyData, useProxy: useProxy)
+        }
         try validateEnvelopeCode(envelope.code, message: envelope.message)
 
         let profileURL = URL(string: "\(baseURL)/#/ic/userinfo")
@@ -357,7 +362,7 @@ public final class LiveLibraryProvider: LibraryProviderProtocol, Sendable {
                 throw ProviderError.networkUnavailable("网络已断开")
             }
             if !useProxy {
-                throw ProviderError.campusNetworkRequired("未连接深大校园网")
+                throw ProviderError.campusNetworkRequired("暂时连不上图书馆，请检查校园网后重试")
             }
             throw ProviderError.serverError(code: String(urlError.errorCode), message: "代理连接失败")
         }
@@ -366,15 +371,12 @@ public final class LiveLibraryProvider: LibraryProviderProtocol, Sendable {
             throw ProviderError.serverError(code: nil, message: "服务器响应无效")
         }
 
-        if (300..<400).contains(http.statusCode) || !page.allows(http.url) {
+        guard page.allows(http.url), !(300..<400).contains(http.statusCode) else {
+            throw ProviderError.campusNetworkRequired("图书馆接口被重定向，请检查校园网或代理")
+        }
+        if http.statusCode == 401 {
             throw ProviderError.authExpired("需要重新登录图书馆")
         }
-
-        let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
-        if contentType.contains("text/html") {
-            throw ProviderError.authExpired("需要重新登录图书馆")
-        }
-
         guard (200..<300).contains(http.statusCode) else {
             throw ProviderError.serverError(code: String(http.statusCode), message: "接口异常（HTTP \(http.statusCode)）")
         }

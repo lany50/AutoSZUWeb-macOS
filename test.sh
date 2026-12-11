@@ -29,6 +29,8 @@ SECURITY=("$SRC/cli.cpp" "$SRC/json_store.cpp" "$SRC/user_data.cpp" "$SRC/uninst
 "$OUT/wifi_reassociate"
 "$CXX" "${COMMON[@]}" "$TEST/campus_hint.cpp" "$SRC/campus_hint.cpp" "$SRC/json_store.cpp" -o "$OUT/campus_hint"
 "$OUT/campus_hint"
+"$CXX" "${COMMON[@]}" "$TEST/runtime_status.cpp" "$SRC/macos/runtime_status.cpp" "$SRC/macos/file_path.cpp" "$SRC/json_store.cpp" "$SRC/status.cpp" "$SRC/wake_signal.cpp" -o "$OUT/runtime_status"
+"$OUT/runtime_status"
 "$CXX" "${COMMON[@]}" -DAUTOSZUWEB_PROXY_PAUSE_TESTING "$TEST/proxy_pause.cpp" "$SRC/macos/proxy_pause.cpp" -o "$OUT/proxy_pause"
 "$OUT/proxy_pause"
 "$CXX" "${COMMON[@]}" "$TEST/proxy_auth_flow.cpp" "$SRC/verified_auth.cpp" "$SRC/campus_hint.cpp" "$SRC/json_store.cpp" "$SRC/status.cpp" "$SRC/wake_signal.cpp" "$SRC/posix/single_instance.cpp" -o "$OUT/proxy_auth_flow"

@@ -86,7 +86,7 @@ struct LibraryTabView: View {
                 } detail: {
                     if let selected {
                         LibraryBookingDetail(selection: selected, draft: $manager.libraryBrowsing.draft, minutes: manager.settings.defaultBookingMinutes,
-                            enabled: manager.libraryCanSubmit, submitting: manager.isSubmittingLibrary, submit: submit,
+                            enabled: manager.libraryCanSubmit, submitting: manager.isSubmittingLibrary, manager: manager, submit: submit,
                             official: { onOpenPortal(manager.portalTarget(for: selected.cabin, slot: selected.slot, date: selected.date)) },
                             close: { manager.libraryBrowsing.selectedID = nil }).id(selected.id)
                     } else {

@@ -17,20 +17,47 @@ public final class ReservationManager {
     public private(set) var autoLoginHaltedReason: String? = nil
 
     /// Lightweight result banner shown over the panel after a one-tap booking attempt.
-    public private(set) var bookingToast: BookingToast? = nil
+    private var visibleToast: BookingToast?
+    private var toastOwner: BookingReceiptKey?
+    public var bookingToast: BookingToast? {
+        if let toastOwner, (reservationOwners()[toastOwner.system] ?? "") != toastOwner.owner { return nil }
+        return visibleToast
+    }
     public private(set) var isRefreshingLibrary = false
     public private(set) var isRefreshingSports = false
     public private(set) var isRefreshingReservations = false
 
-    /// 待支付的体育订单（未支付 45 分钟后系统会自动取消，所以要一直显示提醒）。
-    public private(set) var unpaidSportsOrders: [SportsUnpaidOrder] = []
+    /// All three order surfaces use the same account-scoped history, including its failure state.
+    var unpaidSportsOrders: [MyReservationItem] {
+        (myReservationsState.payload ?? []).filter { $0.system == .sports && $0.status == .pendingPayment }
+    }
+
+    var sportsPaymentSummary: String {
+        let count = unpaidSportsOrders.count
+        switch myReservationsState {
+        case .idle: return "待同步"
+        case .loading: return count > 0 ? "上次 \(count) 笔 · 同步中" : "同步中"
+        default:
+            if staleReservationSources.contains(.sports) {
+                return count > 0 ? "上次 \(count) 笔 · 待核对" : "状态待核对"
+            }
+            return count > 0 ? "\(count) 笔待处理" : "无待支付"
+        }
+    }
+
+    func canPaySportsOrder(_ item: MyReservationItem) -> Bool {
+        item.system == .sports && item.status == .pendingPayment && item.paymentOrderID != nil &&
+            !item.isMockData && !isRefreshingReservations && !staleReservationSources.contains(.sports)
+    }
     public private(set) var autoPaymentOrderID: String?
     public private(set) var requestPaymentSelection = false
-    private var unpaidRevision = 0
     private var paymentOwner: String?
     private let paymentService: any SportsPaymentProviding
     private var historyBySource: [ReservationSystemKind: CachedEntry<[MyReservationItem]>] = [:]
     private var historyOwners: [ReservationSystemKind: String] = [:]
+    @ObservationIgnored var fetchCommunityHistory: @MainActor (UUID, [String]) async throws -> [MyReservationItem] = {
+        try await CommunityHistoryService.fetch(profile: $0, accounts: $1)
+    }
     private var needsHistoryRefresh = false
     public private(set) var staleReservationSources: Set<ReservationSystemKind> = []
     public private(set) var paymentStatusMessage: String? = nil
@@ -62,6 +89,8 @@ public final class ReservationManager {
     private var libraryResultQuery: LibraryQuery?
     private var sportsResultQuery: SportsQuery?
     private(set) var sportsConditionNote: String?
+    private var protectedBookings: [BookingReceiptKey: BookingReceiptState] = [:]
+    private static let pendingReceiptCacheKey = "pending-booking-receipts-v1"
     @ObservationIgnored private var libraryFetch: (query: LibraryQuery, task: Task<Void, Never>)?
     @ObservationIgnored private var sportsFetch: (query: SportsQuery, task: Task<Void, Never>)?
     private(set) var isSubmittingLibrary = false
@@ -123,6 +152,9 @@ public final class ReservationManager {
         self.networkMonitor = networkMonitor
         self.authManager = authManager
         self.cacheManager = cacheManager
+        let today = SZUDateFormatting.ymdString(from: Date())
+        protectedBookings = (cacheManager.load([BookingReceiptKey: BookingReceiptState].self,
+            forKey: Self.pendingReceiptCacheKey)?.value ?? [:]).filter { $0.key.date >= today }
         self.notificationManager = notificationManager
         self.launchAtLogin = launchAtLogin
         self.paymentService = paymentService
@@ -134,8 +166,8 @@ public final class ReservationManager {
     public func bootstrap() async {
         networkMonitor.start()
         launchAtLogin.refreshStatus()
-        if let liveLib = libraryProvider as? LiveLibraryProvider, authManager.readLibraryToken() != nil {
-            let verified = await liveLib.verifySession()
+        if let liveLib = libraryProvider as? LiveLibraryProvider, let token = authManager.readLibraryToken(),
+           let verified = await liveLib.verifySession(), authManager.readLibraryToken() == token {
             authManager.markLibraryStatus(verified)
         }
         await refreshAll()
@@ -329,10 +361,7 @@ public final class ReservationManager {
             }
         } catch let error as ProviderError {
             guard !Task.isCancelled, libraryQuery == query else { return }
-            // 图书馆会话可能以「解析失败 / 服务端异常」的形式掉线，而不只是 300；
-            // 只要有 token 在，就再静默重登一次，避免用户看到莫名其妙的空列表。
-            let shouldTryRelogin = error.kind == .authExpired || authManager.readLibraryToken() != nil
-            if shouldTryRelogin {
+            if error.kind == .authExpired {
                 if allowAuto, let overrideMessage = await trySilentLibraryAutoLogin() {
                     guard !Task.isCancelled, libraryQuery == query else { return }
                     if overrideMessage.isEmpty {
@@ -423,13 +452,13 @@ public final class ReservationManager {
             } else {
                 sportsState = .loaded(data: snapshot, updatedAt: now, source: sportsProvider.sourceKind)
             }
-            await refreshUnpaidOrders()
         } catch let error as ProviderError {
             guard !Task.isCancelled, sportsQuery == query else { return }
             if case .authExpired = error {
                 if allowAuto, let overrideMessage = await trySilentSportsAutoLogin() {
                     guard !Task.isCancelled, sportsQuery == query else { return }
                     if overrideMessage.isEmpty {
+                        await refreshMyReservations()
                         allowAuto = false
                         continue
                     }
@@ -486,7 +515,8 @@ public final class ReservationManager {
 
     private func reservationOwners() -> [ReservationSystemKind: String] {
         var result: [ReservationSystemKind: String] = [:]
-        for source in ReservationSystemKind.allCases {
+        if let profile = authManager.communityHistoryProfile { result[.community] = profile.owner }
+        for source in [ReservationSystemKind.library, .sports] {
             let mock = source == .library ? libraryProvider.sourceKind.isMock : sportsProvider.sourceKind.isMock
             let identity = source == .library
                 ? authManager.readLibraryAccNo().map { "acc-\($0)" } ?? authManager.readLibraryToken()
@@ -506,6 +536,9 @@ public final class ReservationManager {
     private func alignHistoryOwners(_ owners: [ReservationSystemKind: String]) {
         let changed = Set(ReservationSystemKind.allCases.filter { historyOwners[$0] != owners[$0] })
         for source in changed {
+            if source == .community, let oldOwner = historyOwners[source] {
+                cacheManager.remove(forKey: historyCacheKey(source, owner: oldOwner))
+            }
             historyBySource[source] = nil
             if let owner = owners[source], !owner.hasPrefix("mock-") {
                 historyBySource[source] = cacheManager.load([MyReservationItem].self, forKey: historyCacheKey(source, owner: owner))
@@ -521,7 +554,18 @@ public final class ReservationManager {
         alignPaymentOwner(owners[.sports])
     }
 
+    func forgetCommunityHistory() {
+        guard let previousOwner = historyOwners[.community] else { return }
+        alignHistoryOwners(reservationOwners())
+        staleReservationSources.remove(.community)
+        Task {
+            await notificationManager.removeCommunityReminders(owner: previousOwner)
+            await refreshMyReservations()
+        }
+    }
+
     public func refreshMyReservations() async {
+        alignHistoryOwners(reservationOwners())
         guard !isRefreshingReservations else { needsHistoryRefresh = true; return }
         isRefreshingReservations = true
         defer { isRefreshingReservations = false }
@@ -534,13 +578,20 @@ public final class ReservationManager {
                                            lastUpdatedAt: historyBySource.values.map(\.savedAt).min())
             var errors: [(ServiceErrorKind, String)] = []
             var successful: Set<ReservationSystemKind> = []
-            for source in ReservationSystemKind.allCases {
+            var invalidated: Set<ReservationSystemKind> = []
+            let sources = ReservationSystemKind.allCases.filter { $0 != .community || owners[.community] != nil }
+            for source in sources {
                 do {
                     guard let owner = owners[source] else { throw ProviderError.authExpired("请先登录") }
                     let items: [MyReservationItem]
                     switch source {
                     case .library: items = try await libraryProvider.fetchMyReservations()
                     case .sports: items = try await sportsProvider.fetchMyReservations()
+                    case .community:
+                        guard let profile = authManager.communityHistoryProfile, profile.owner == owner else {
+                            needsHistoryRefresh = true; continue
+                        }
+                        items = try await fetchCommunityHistory(profile.id, profile.accounts)
                     }
                     guard reservationOwners()[source] == owner else { needsHistoryRefresh = true; continue }
                     let now = Date()
@@ -550,6 +601,12 @@ public final class ReservationManager {
                     }
                     successful.insert(source)
                 } catch {
+                    if source == .community, let failure = error as? CommunityHistoryService.Failure,
+                       failure.invalidatesHistory, let owner = owners[source], reservationOwners()[source] == owner {
+                        historyBySource[source] = nil
+                        cacheManager.remove(forKey: historyCacheKey(source, owner: owner))
+                        invalidated.insert(source)
+                    }
                     let e = error as? ProviderError
                     errors.append((e?.kind ?? .serverError(code: nil), "\(source.rawValue)：\(e?.userMessage ?? error.localizedDescription)"))
                 }
@@ -559,7 +616,7 @@ public final class ReservationManager {
             let combined = MyReservationItem.ordered(historyBySource.values.flatMap(\.value))
             let date = historyBySource.values.map(\.savedAt).min() ?? Date()
             let source: DataSourceKind = combined.contains(where: \.isMockData) ? .mock(label: "示例") : .live
-            staleReservationSources = Set(ReservationSystemKind.allCases).subtracting(successful)
+            staleReservationSources = Set(sources).subtracting(successful)
             if let first = errors.first {
                 let message = errors.map(\.1).joined(separator: " · ")
                 if historyBySource.isEmpty { myReservationsState = .failed(kind: first.0, message: message, cached: nil, lastUpdatedAt: nil) }
@@ -568,7 +625,7 @@ public final class ReservationManager {
                 myReservationsState = .loaded(data: combined, updatedAt: date, source: source)
             }
             await notificationManager.syncReminders(for: combined, owners: owners,
-                authoritative: successful.union(ReservationSystemKind.allCases.filter { owners[$0] == nil }),
+                authoritative: successful.union(invalidated).union(ReservationSystemKind.allCases.filter { owners[$0] == nil }),
                 enabled: settings.remindersEnabled)
         } while needsHistoryRefresh
     }
@@ -579,22 +636,164 @@ public final class ReservationManager {
     }
 
     func setItemReminder(_ enabled: Bool, for item: MyReservationItem) async {
-        guard let owner = historyOwners[item.system], reservationOwners()[item.system] == owner else { return }
+        guard let owner = historyOwners[item.system], reservationOwners()[item.system] == owner,
+              historyBySource[item.system]?.value.contains(item) == true else { return }
         notificationManager.setMuted(!enabled, for: item, owner: owner)
-        await notificationManager.syncReminders(for: historyBySource[item.system]?.value ?? [], owners: historyOwners,
-            authoritative: [item.system], enabled: settings.remindersEnabled)
+        await syncRemindersAfterPreferenceChange()
     }
 
     func setRemindersEnabled(_ enabled: Bool) async {
         settings.remindersEnabled = enabled
+        await syncRemindersAfterPreferenceChange()
+    }
+
+    private func syncRemindersAfterPreferenceChange() async {
         let owners = reservationOwners()
         alignHistoryOwners(owners)
+        // Keep notifications already scheduled for an unavailable source. A preference change
+        // cannot turn a cached (or still-loading) list into evidence for scheduling new ones.
+        let verified: Set<ReservationSystemKind> = myReservationsState.isLoading ? [] :
+            Set(historyBySource.keys).subtracting(staleReservationSources)
         await notificationManager.syncReminders(for: historyBySource.values.flatMap(\.value), owners: owners,
-            authoritative: Set(historyBySource.keys), enabled: enabled)
+            authoritative: verified, enabled: settings.remindersEnabled)
+    }
+
+    func receiptKey(for request: LibraryBookingRequest) -> BookingReceiptKey {
+        .init(owner: reservationOwners()[.library] ?? "", system: .library, resource: String(request.devId),
+              date: SZUDateFormatting.ymdString(from: request.date), time: "\(request.startTime)-\(request.endTime)")
+    }
+
+    func receiptKey(for slot: SportsVenueSlot) -> BookingReceiptKey {
+        .init(owner: reservationOwners()[.sports] ?? "", system: .sports, resource: slot.courtWID,
+              date: slot.dateText, time: slot.timeRange)
+    }
+
+    func isBookingProtected(_ key: BookingReceiptKey) -> Bool { protectedBookings[key] != nil }
+
+    func receiptWasConfirmed(_ key: BookingReceiptKey) -> Bool {
+        protectedBookings[key] == .confirmedInHistory || protectedBookings[key] == .acceptedBySchool
+    }
+
+    func allowNewBooking(afterChecking key: BookingReceiptKey) {
+        guard !isSubmittingLibrary, !isSubmittingSports, key.owner == reservationOwners()[key.system] else { return }
+        setReceiptState(nil, for: key)
+    }
+
+    private func setReceiptState(_ state: BookingReceiptState?, for key: BookingReceiptKey) {
+        protectedBookings[key] = state
+        try? cacheManager.save(protectedBookings, forKey: Self.pendingReceiptCacheKey)
+    }
+
+    private func recordsURL(for system: ReservationSystemKind) -> URL {
+        if system == .sports { return SportsVenueSlot.myBookingURL }
+        let base = shouldUseOffCampusLibraryProxy ? LiveLibraryProvider.ezproxyBaseURL : LiveLibraryProvider.campusBaseURL
+        return URL(string: "\(base)/#/ic/userinfo")!
+    }
+
+    private struct CheckedBooking {
+        let key: BookingReceiptKey
+        let result: BookingSubmitResult
+        let toast: BookingToast
+        let hasDirectReceipt: Bool
+    }
+
+    private func requireCurrentOwner(_ key: BookingReceiptKey) throws {
+        guard (reservationOwners()[key.system] ?? "") == key.owner else { throw BookingReceiptError.ownerChanged }
+    }
+
+    private func bookOrCheck(_ original: BookingReceiptKey,
+                             submit: () async throws -> BookingSubmitResult) async throws -> CheckedBooking {
+        var key = original
+        if !isBookingProtected(key) {
+            // The numeric account can first become known during the library preflight.
+            // Only that transition, with the very same token, is an identity refinement.
+            let initialToken = key.system == .library && authManager.readLibraryAccNo() == nil ? authManager.readLibraryToken() : nil
+            func currentKey() throws -> BookingReceiptKey {
+                if (reservationOwners()[original.system] ?? "") == original.owner { return original }
+                guard let initialToken, authManager.readLibraryToken() == initialToken,
+                      authManager.readLibraryAccNo() != nil, let owner = reservationOwners()[.library] else {
+                    throw BookingReceiptError.ownerChanged
+                }
+                let refined = BookingReceiptKey(owner: owner, system: .library, resource: original.resource, date: original.date, time: original.time)
+                setReceiptState(.awaitingReceipt, for: refined)
+                setReceiptState(nil, for: original)
+                return refined
+            }
+            setReceiptState(.awaitingReceipt, for: key)
+            let response: Result<BookingSubmitResult, Error>
+            do { response = .success(try await submit()) } catch { response = .failure(error) }
+            // No account-scoped UI, lock release, or later payment may use a different owner.
+            // Leave the original account's protection in place if it changed during the POST.
+            key = try currentKey()
+            switch response {
+            case .success(let result):
+                setReceiptState(.acceptedBySchool, for: key)
+                let detail = key.system == .library ? "\(key.date)  \(key.time)" :
+                    (result.requiresPayment ? "请在「我的预约」查看待支付订单" : nil)
+                return .init(key: key, result: result, toast: .init(kind: .success, title: result.message, detail: detail), hasDirectReceipt: true)
+            case .failure(let error):
+                guard case BookingReceiptError.missing = error else {
+                    setReceiptState(nil, for: key)
+                    throw error
+                }
+            }
+        }
+        return try await reconcileReceipt(key)
+    }
+
+    /// A click on “重新核对” has no path to a booking POST, even if the account
+    /// changes or the pending entry is cleared before SwiftUI starts this task.
+    func checkPendingReceipt(_ key: BookingReceiptKey) async {
+        guard isBookingProtected(key), key.owner == reservationOwners()[key.system] else { return }
+        if key.system == .library {
+            guard !isSubmittingLibrary else { return }
+            isSubmittingLibrary = true
+        } else if key.system == .sports {
+            guard !isSubmittingSports else { return }
+            isSubmittingSports = true
+        } else { return }
+        defer {
+            if key.system == .library { isSubmittingLibrary = false } else { isSubmittingSports = false }
+        }
+        do {
+            let checked = try await reconcileReceipt(key)
+            await refreshMyReservations()
+            try requireCurrentOwner(key)
+            showToast(checked.toast, owner: key)
+        } catch { presentBookingError(error) }
+    }
+
+    private func reconcileReceipt(_ key: BookingReceiptKey) async throws -> CheckedBooking {
+        let pending = BookingReceiptError.pending(recordsURL(for: key.system), key)
+        try requireCurrentOwner(key)
+        guard !key.owner.isEmpty else { throw pending }
+        showToast(.init(kind: .info, title: "结果待核对", detail: "正在查看学校预约记录，不会重复提交。"), owner: key)
+        let rows: [MyReservationItem]
+        do {
+            if key.system == .library { rows = try await libraryProvider.fetchMyReservations() }
+            else if key.system == .sports { rows = try await sportsProvider.fetchMyReservations() }
+            else { throw pending }
+        } catch { try requireCurrentOwner(key); throw pending }
+        try requireCurrentOwner(key)
+        let matches = rows.filter(key.matches)
+        guard matches.count == 1, let found = matches.first else {
+            setReceiptState(.awaitingReceipt, for: key)
+            throw pending
+        }
+        setReceiptState(.confirmedInHistory, for: key)
+        // The record confirms the slot is booked, not which request created it.
+        // The user can inspect payment status in history. Never open payment on this path.
+        let result = BookingSubmitResult(message: "已在学校记录查到此时段的预约", followUpURL: found.officialURL)
+        let toast = BookingToast(kind: .success, title: result.message,
+            detail: found.status == .pendingPayment ? "这笔订单待支付，请在「我的预约」核对。" : "\(key.date)  \(key.time)")
+        return .init(key: key, result: result, toast: toast, hasDirectReceipt: false)
     }
 
     public func submitLibraryBooking(_ request: LibraryBookingRequest) async throws -> BookingSubmitResult {
-        guard libraryCanSubmit, let snapshot = libraryState.payload,
+        let key = receiptKey(for: request)
+        guard !isSubmittingLibrary else { throw ProviderError.parseError("正在处理上一次请求") }
+        if !isBookingProtected(key) {
+            guard libraryCanSubmit, let snapshot = libraryState.payload,
               Calendar.current.isDate(request.date, inSameDayAs: snapshot.date),
               let cabin = snapshot.cabins.first(where: { Int($0.id) == request.devId }),
               (cabin.minimumParticipants ?? 1) <= 1,
@@ -603,31 +802,43 @@ public final class ReservationManager {
               cabin.slots.contains(where: { $0.status == .available &&
                   (LibrarySlotBuilder.parseHHMM($0.startTime) ?? 1441) <= a &&
                   (LibrarySlotBuilder.parseHHMM($0.endTime) ?? -1) >= b }) else {
-            throw ProviderError.parseError("可约时段已变化，请刷新后重新选择")
+                throw ProviderError.parseError("可约时段已变化，请刷新后重新选择")
+            }
         }
         isSubmittingLibrary = true
         defer { isSubmittingLibrary = false }
-        let result = try await libraryProvider.submitReservation(request)
-        showToast(BookingToast(kind: .success, title: result.message, detail: "\(SZUDateFormatting.ymdString(from: request.date))  \(request.startTime)–\(request.endTime)"))
+        let checked = try await bookOrCheck(key) { try await libraryProvider.submitReservation(request) }
+        try requireCurrentOwner(checked.key)
+        showToast(checked.toast, owner: checked.key)
         await refreshLibrary(allowAutoLogin: false)
+        try requireCurrentOwner(checked.key)
         await refreshMyReservations()
-        return result
+        try requireCurrentOwner(checked.key)
+        if checked.hasDirectReceipt { setReceiptState(nil, for: checked.key) }
+        return checked.result
     }
 
     public func submitSportsBooking(slot: SportsVenueSlot) async throws -> BookingSubmitResult {
-        guard sportsCanSubmit, slot.canDirectBook, sportsState.payload?.slots.contains(slot) == true,
-              selectedVenueName == "全部" || selectedVenueName == slot.venueName else {
-            throw ProviderError.parseError("场地状态已变化，请刷新后重新选择")
+        let key = receiptKey(for: slot)
+        guard !isSubmittingSports else { throw ProviderError.parseError("正在处理上一次请求") }
+        if !isBookingProtected(key) {
+            guard sportsCanSubmit, slot.canDirectBook, sportsState.payload?.slots.contains(slot) == true,
+                  selectedVenueName == "全部" || selectedVenueName == slot.venueName else {
+                throw ProviderError.parseError("场地状态已变化，请刷新后重新选择")
+            }
         }
         isSubmittingSports = true
         defer { isSubmittingSports = false }
-        let result = try await sportsProvider.submitReservation(slot: slot)
-        showToast(BookingToast(kind: .success, title: result.message,
-                               detail: result.requiresPayment ? "请在「我的预约」查看待支付订单" : nil))
+        let checked = try await bookOrCheck(key) { try await sportsProvider.submitReservation(slot: slot) }
+        try requireCurrentOwner(checked.key)
+        showToast(checked.toast, owner: checked.key)
         await refreshSports(allowAutoLogin: false)
+        try requireCurrentOwner(checked.key)
         await refreshMyReservations()
-        if result.requiresPayment { schedulePaymentIfIdentified(orderID: result.sportsOrderWID) }
-        return result
+        try requireCurrentOwner(checked.key)
+        if checked.hasDirectReceipt { setReceiptState(nil, for: checked.key) }
+        if checked.result.requiresPayment { schedulePaymentIfIdentified(orderID: checked.result.sportsOrderWID) }
+        return checked.result
     }
 
     public func evaluateStaleness(now: Date = Date(), maxAge: TimeInterval = ReservationManager.defaultStaleAge) {
@@ -773,6 +984,12 @@ public final class ReservationManager {
     // MARK: - 一键预约（One-tap booking）
 
     func presentBookingError(_ error: Error) {
+        if case BookingReceiptError.ownerChanged = error { return }
+        if case BookingReceiptError.pending(let url, let owner) = error {
+            guard (reservationOwners()[owner.system] ?? "") == owner.owner else { return }
+            showToast(.init(kind: .info, title: "结果待核对", detail: "暂未确认这笔预约。请在学校官网查看记录，或稍后重新核对。", followUpURL: url), owner: owner)
+            return
+        }
         let detail = (error as? ProviderError)?.userMessage ?? error.localizedDescription
         showToast(BookingToast(kind: .failure, title: "预约未完成", detail: detail))
     }
@@ -799,30 +1016,15 @@ public final class ReservationManager {
     private func alignPaymentOwner(_ owner: String?) {
         guard paymentOwner != owner else { return }
         paymentOwner = owner
-        unpaidRevision += 1
-        unpaidSportsOrders = []
         autoPaymentOrderID = nil
         requestPaymentSelection = false
         paymentStatusMessage = nil
     }
 
-    public func refreshUnpaidOrders() async {
-        let owner = reservationOwners()[.sports]
-        alignPaymentOwner(owner)
-        guard owner != nil, !sportsProvider.sourceKind.isMock else { return }
-        unpaidRevision += 1
-        let ticket = unpaidRevision
-        do {
-            let orders = try await paymentService.unpaidOrders()
-            guard ticket == unpaidRevision, owner == reservationOwners()[.sports] else { return }
-            unpaidSportsOrders = orders
-        } catch {
-            guard ticket == unpaidRevision, owner == reservationOwners()[.sports] else { return }
-            paymentStatusMessage = "待支付列表暂未更新，请稍后刷新。"
-        }
-    }
+    var currentPaymentOwner: String? { reservationOwners()[.sports] }
 
     public func schedulePaymentIfIdentified(orderID: String?) {
+        alignPaymentOwner(currentPaymentOwner)
         autoPaymentOrderID = nil
         requestPaymentSelection = false
         guard settings.autoOpenPaymentAfterBooking else { return }
@@ -837,12 +1039,12 @@ public final class ReservationManager {
 
     public func consumePaymentSelection() -> Bool {
         defer { requestPaymentSelection = false }
-        return requestPaymentSelection
+        return paymentOwner != nil && paymentOwner == currentPaymentOwner && requestPaymentSelection
     }
 
     public func consumeAutoPaymentOrderID() -> String? {
         defer { autoPaymentOrderID = nil }
-        return settings.autoOpenPaymentAfterBooking ? autoPaymentOrderID : nil
+        return paymentOwner != nil && paymentOwner == currentPaymentOwner && settings.autoOpenPaymentAfterBooking ? autoPaymentOrderID : nil
     }
 
     public func preparePayment(orderID: String) async throws -> SportsPaymentContext {
@@ -853,7 +1055,6 @@ public final class ReservationManager {
         // A stale row, an expired order or a reordered list can never select another WID.
         let fresh = try await paymentService.unpaidOrders()
         guard owner == reservationOwners()[.sports] else { throw SportsPaymentError.authExpired }
-        unpaidSportsOrders = fresh
         guard let order = fresh.first(where: { $0.id == orderID }) else { throw SportsPaymentError.noUnpaidOrder }
         let quote = try await paymentService.quote(for: order)
         guard owner == reservationOwners()[.sports] else { throw SportsPaymentError.authExpired }
@@ -878,7 +1079,6 @@ public final class ReservationManager {
         paymentStatusMessage = verified.label
         showToast(BookingToast(kind: verified == .paid ? .success : .info, title: verified.label,
                                detail: verified == .unknown ? "请在「我的预约」或学校官网核对后再支付。" : nil))
-        await refreshUnpaidOrders()
         await refreshMyReservations()
     }
 
@@ -901,7 +1101,7 @@ public final class ReservationManager {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(8 * 60))
                 guard !Task.isCancelled, let self else { return }
-                guard self.authManager.readLibraryToken() != nil else {
+                guard let token = self.authManager.readLibraryToken() else {
                     // 没有 token 但已保存密码：交给 refreshLibrary 走静默重登，而不是永远跳过。
                     if self.settings.autoLoginEnabled,
                        self.autoLoginHaltedReason == nil,
@@ -911,17 +1111,10 @@ public final class ReservationManager {
                     continue
                 }
                 guard let live = self.libraryProvider as? LiveLibraryProvider else { continue }
-                var status = await live.verifySession()
-                if !status.isSignedIn {
-                    // 合盖、切 Wi-Fi 或校园网认证期间的一次超时不应当被当成掉线：隔几秒复查一次。
-                    try? await Task.sleep(for: .seconds(5))
-                    guard !Task.isCancelled else { return }
-                    status = await live.verifySession()
-                }
-                if !status.isSignedIn {
-                    self.authManager.markLibraryStatus(status)
-                    await self.refreshLibrary()
-                }
+                guard let status = await live.verifySession(), !Task.isCancelled,
+                      self.authManager.readLibraryToken() == token else { continue }
+                self.authManager.markLibraryStatus(status)
+                if !status.isSignedIn { await self.refreshLibrary() }
             }
         }
     }
@@ -931,16 +1124,18 @@ public final class ReservationManager {
     public func dismissToast() {
         toastDismissTask?.cancel()
         toastDismissTask = nil
-        bookingToast = nil
+        visibleToast = nil
+        toastOwner = nil
     }
 
-    private func showToast(_ toast: BookingToast) {
+    private func showToast(_ toast: BookingToast, owner: BookingReceiptKey? = nil) {
         toastDismissTask?.cancel()
-        bookingToast = toast
+        toastOwner = owner
+        visibleToast = toast
         toastDismissTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(toast.kind == .success ? 6 : 9))
             guard !Task.isCancelled else { return }
-            await MainActor.run { self?.bookingToast = nil }
+            await MainActor.run { self?.visibleToast = nil; self?.toastOwner = nil }
         }
     }
 

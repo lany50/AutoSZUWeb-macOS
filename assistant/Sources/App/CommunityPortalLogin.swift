@@ -22,6 +22,7 @@ enum CommunityAccountState: String {
 enum CommunityPortalLogin {
     static let callback = "http://swzx.szu.edu.cn/venue-api/login/cas"
     static let casLogin = URL(string: "https://authserver.szu.edu.cn/authserver/login")!
+    static let historyEnabledKey = "communityPortal.historyVerified"
     static let profileKey = "communityPortal.browserProfile"
     static let ownerKey = "communityPortal.browserOwner"
     static let passwordAttemptedKey = "communityPortal.passwordSubmittedForService"
