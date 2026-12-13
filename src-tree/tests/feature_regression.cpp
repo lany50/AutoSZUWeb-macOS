@@ -124,11 +124,17 @@ int main()
     retry.Reset(); retry.Fail(Failure::AccountRestricted,100);
     Check(Decide(true,false,true,false,false,retry,10000) == Action::NeedUser,
         "restricted account requires user action");
-    Check(!Observation::IsDormitoryResponse("<html>home router</html>"), "home router HTML is not campus proof");
-    Check(!Observation::IsDormitoryResponse(R"({"result":0,"ret_code":1,"msg":42})"),
-        "malformed portal types do not crash detection");
-    Check(Observation::IsDormitoryResponse(R"(jsonpReturn({"result":0,"ret_code":"1","msg":"无法获取用户认证账号！"});)"),
-        "captured real dormitory response identifies portal");
+    Check(!Observation::IsDormitoryConfig("<html>home router</html>"), "home router HTML is not campus proof");
+    for (auto invalid : {R"(dr1003({"code":1,"data":42}))",
+                          R"(dr1003({"code":1,"data":{"page_name":"other","login_method":"1"}}))",
+                          R"(dr1003({"code":0,"data":{"page_name":"szu20201219_20211224135550","login_method":"1"}}))",
+                          R"(dr1003({"code":1,"data":{"page_name":"szu20201219_20211224135550","login_method":"2"}}))",
+                          R"(cb({"code":1,"data":{"page_name":"szu20201219_20211224135550","login_method":"1"}}))",
+                          R"(jsonpReturn({"result":0,"ret_code":"1","msg":"无法获取用户认证账号！"});)"})
+        Check(!Observation::IsDormitoryConfig(invalid), "only an SZU login page config can identify the dorm endpoint");
+    Check(Observation::IsDormitoryConfig(
+        R"(dr1003({"code":1,"data":{"page_name":"szu20201219_20211224135550","login_method":"1"}});)"),
+        "read-only SZU page config identifies the dormitory without calling login");
     Check(!Observation::IsTeachingResponse(R"({"error":"ok"})"), "generic OK response is not SRun proof");
     Check(Observation::IsTeachingResponse(R"(_({"error":"not_online_error"}))"), "SRun offline state identifies portal");
     {

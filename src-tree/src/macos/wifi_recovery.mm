@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <csignal>
 #include <fcntl.h>
+#include <optional>
 #include <spawn.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -38,8 +39,9 @@ namespace WiFiRecovery
             if (value && CFGetTypeID(value) == CFDictionaryGetTypeID())
             {
                 auto token = CFDictionaryGetValue(static_cast<CFDictionaryRef>(value), CFSTR("ProfileID"));
-                if (token && CFGetTypeID(token) == CFStringGetTypeID())
-                    CFStringGetCString(static_cast<CFStringRef>(token), buf, sizeof(buf), kCFStringEncodingASCII);
+                if (token && CFGetTypeID(token) == CFStringGetTypeID() &&
+                    !CFStringGetCString(static_cast<CFStringRef>(token), buf, sizeof(buf), kCFStringEncodingASCII))
+                    buf[0] = '\0';
             }
             if (value) CFRelease(value);
             return ValidProfile(buf) ? buf : "";
@@ -69,18 +71,19 @@ namespace WiFiRecovery
             return ValidProfile(id) ? id : "";
         }
 
-        bool Inactive(NSString* name)
+        std::optional<bool> StateFlag(NSString* name, NSString* entity, CFStringRef field)
         {
-            NSString* key = [NSString stringWithFormat:@"State:/Network/Interface/%@/Link", name];
+            NSString* key = [NSString stringWithFormat:@"State:/Network/Interface/%@/%@", name, entity];
             CFPropertyListRef value = SCDynamicStoreCopyValue(nullptr, (__bridge CFStringRef)key);
-            bool inactive = false;
+            std::optional<bool> result;
             if (value && CFGetTypeID(value) == CFDictionaryGetTypeID())
             {
-                auto flag = CFDictionaryGetValue(static_cast<CFDictionaryRef>(value), kSCPropNetLinkActive);
-                inactive = flag && CFEqual(flag, kCFBooleanFalse);
+                auto flag = CFDictionaryGetValue(static_cast<CFDictionaryRef>(value), field);
+                if (flag && CFGetTypeID(flag) == CFBooleanGetTypeID())
+                    result = CFBooleanGetValue(static_cast<CFBooleanRef>(flag));
             }
             if (value) CFRelease(value);
-            return inactive;
+            return result;
         }
 
         bool Saved(CWInterface* iface)
@@ -89,6 +92,41 @@ namespace WiFiRecovery
                 if ([[p ssid] isEqualToString:CampusSSID] && [p security] == kCWSecurityNone)
                     return true;
             return false;
+        }
+
+        // Called with a verified CoreWLAN interface. Keep ambiguous observations
+        // distinct from a positively identified replacement network.
+        Detail::Link Association(CWInterface* iface, const std::string& enrolled)
+        {
+            using L = Detail::Link;
+            NSString* dev = [iface interfaceName];
+            if (!iface || !dev.length) return L::Settling;
+            if (![iface powerOn])
+            {
+                // CoreWLAN also returns NO on read error. A transient failure
+                // should not cancel follow-up checks on a healthy radio.
+                return StateFlag(dev, @"AirPort", CFSTR("Power Status")) == false ?
+                    L::PowerOff : L::Settling;
+            }
+            const auto mode = [iface interfaceMode];
+            const auto active = StateFlag(dev, @"Link", kSCPropNetLinkActive);
+            if (mode == kCWInterfaceModeNone)
+                return active == false ? L::Detached : L::Settling;
+            if (mode != kCWInterfaceModeStation) return L::OtherOrUnknown;
+            if (![iface wlanChannel]) return active == false ? L::Detached : L::Settling;
+            if (active == false || StateFlag(dev, @"AirPort", CFSTR("Busy")) == true)
+                return L::Settling;
+            auto name = [iface ssid];
+            const bool visible = name.length && ![name isEqualToString:@"<redacted>"] &&
+                ![name isEqualToString:@"<private>"];
+            const auto security = [iface security];
+            if (security == kCWSecurityUnknown) return L::Settling;
+            if (visible && ![name isEqualToString:CampusSSID]) return L::Other;
+            const auto profile = enrolled.empty() ? std::string{} : CurrentProfile(dev);
+            if (!profile.empty() && profile != enrolled)
+                return !visible && active == true ? L::Other : L::Settling;
+            if (!visible && profile.empty()) return L::Settling;
+            return security == kCWSecurityNone ? L::Original : L::Other;
         }
 
         struct Native
@@ -116,7 +154,7 @@ namespace WiFiRecovery
                         Detail::Link::Original : Detail::Link::OtherOrUnknown;
                 // During transitions a station may still have a stale SC token.
                 // Require a real associated channel in addition to the token.
-                if (![iface wlanChannel]) return Inactive([iface interfaceName]) ?
+                if (![iface wlanChannel]) return StateFlag([iface interfaceName], @"Link", kSCPropNetLinkActive) == false ?
                     Detail::Link::Detached : Detail::Link::Settling;
                 const auto profile = CurrentProfile([iface interfaceName]);
                 if (!profile.empty() && !enrolled.empty())
@@ -216,6 +254,23 @@ namespace WiFiRecovery
                 return false;
             }
         };
+    }
+
+    Detail::Link CurrentLink(const std::string& originalInterface)
+    {
+        @autoreleasepool {
+            CWWiFiClient* client = [CWWiFiClient sharedWiFiClient];
+            NSArray<NSString*>* devices = [client interfaceNames];
+            NSString* dev = originalInterface.empty() ?
+                (devices.count == 1 ? devices.firstObject : nil) :
+                [NSString stringWithUTF8String:originalInterface.c_str()];
+            if (!dev.length || ![devices containsObject:dev]) return Detail::Link::Settling;
+            auto iface = [client interfaceWithName:dev];
+            if (![[iface interfaceName] isEqualToString:dev]) return Detail::Link::Settling;
+            auto link = Association(iface, EnrolledProfile([dev UTF8String]));
+            if (link == Detail::Link::Original && !Saved(iface)) return Detail::Link::Settling;
+            return link;
+        }
     }
 
     bool Ready(const Observation::Campus& campus)

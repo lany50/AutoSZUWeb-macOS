@@ -6,8 +6,9 @@ struct LibraryTabView: View {
     let onOpenPortal: (ReservationPortalTarget) -> Void
     let onRequestLibraryLogin: () -> Void
     private var dates: [Date] {
-        let calendar = Calendar.current
-        return (0..<3).compactMap { calendar.date(byAdding: .day, value: $0, to: calendar.startOfDay(for: Date())) }
+        let calendar = CommunityScheduleClock.calendar
+        let choices = (0..<3).compactMap { calendar.date(byAdding: .day, value: $0, to: calendar.startOfDay(for: Date())) }
+        return choices.contains(manager.selectedLibraryDate) ? choices : choices + [manager.selectedLibraryDate]
     }
 
     var body: some View {
@@ -16,7 +17,11 @@ struct LibraryTabView: View {
             capacity: manager.libraryBrowsing.capacity, period: manager.libraryBrowsing.period, onlyAvailable: manager.libraryBrowsing.onlyAvailable) } ?? []
         let grouped = Dictionary(grouping: rows, by: { $0.cabin.id })
         let selected = rows.first { $0.id == manager.libraryBrowsing.selectedID }
-        let first = rows.first { $0.slot.status == .available }
+        let first = rows.first {
+            let window = manager.defaultWindow(for: $0.slot, cabin: $0.cabin)
+            return $0.slot.status == .available && manager.meetsDuration(start: window.start, end: window.end) &&
+                manager.conflict(day: $0.date, start: window.start, end: window.end) == nil
+        }
         GeometryReader { geometry in
             VStack(alignment: .leading, spacing: 0) {
                 if selected == nil || geometry.size.width >= ReservationLayout.splitThreshold {
@@ -109,9 +114,11 @@ struct LibraryTabView: View {
     }
 
     private func slotRow(_ item: LibraryBookingSelection) -> some View {
-        let direct = manager.settings.oneTapBookingEnabled && item.slot.status == .available &&
-            (item.cabin.minimumParticipants ?? 1) <= 1 && manager.libraryCanSubmit
         let w = manager.defaultWindow(for: item.slot, cabin: item.cabin)
+        let full = manager.meetsDuration(start: w.start, end: w.end)
+        let conflict = manager.conflict(day: item.date, start: w.start, end: w.end)
+        let direct = full && conflict == nil && manager.settings.oneTapBookingEnabled && item.slot.status == .available &&
+            (item.cabin.minimumParticipants ?? 1) <= 1 && manager.libraryCanSubmit
         return Button {
             manager.libraryBrowsing.selectedID = item.id
             if direct, !NSEvent.modifierFlags.contains(.option), let id = Int(item.cabin.id) {
@@ -122,8 +129,12 @@ struct LibraryTabView: View {
             HStack(spacing: 10) {
                 Text(direct ? "\(w.start)–\(w.end)" : item.slot.rangeText).font(SZUTheme.reading.weight(.semibold)).monospacedDigit()
                 Spacer(minLength: 4)
+                if item.slot.status == .available && (!full || conflict != nil) {
+                    Text(full ? "时间冲突" : "时长不足").font(.callout).foregroundStyle(.orange)
+                } else {
                 ReservationStatusTag(title: direct ? "单击预约 · 空闲至 " + item.slot.endTime : item.slot.note ?? item.slot.status.displayName,
                                      available: item.slot.status == .available)
+                }
             }.padding(.vertical, 6).contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityLabel("\(item.cabin.name)，\(item.slot.rangeText)，\(item.slot.status.displayName)")
         .tag(item.id).id(item.id)

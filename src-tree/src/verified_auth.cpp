@@ -2,14 +2,19 @@
 #include "auth_attempt.h"
 #include "event_history.h"
 #include "file_path.h"
+#include "json_store.h"
 #include "proxy_auth.h"
 #include "status.h"
 #include "web.h"
+#include "eportal_request.h"
 
 #ifdef __APPLE__
 #include "notify.h"
 #include "proxy_pause.h"
 #include "proxy_tunnel.h"
+#include <CommonCrypto/CommonDigest.h>
+#else
+#include <openssl/sha.h>
 #endif
 
 #include <chrono>
@@ -17,6 +22,91 @@
 
 namespace Auth
 {
+    std::string SavedCredentialKey(const std::string& encryptedAccount, const std::string& encryptedPassword)
+    {
+        if (encryptedAccount.empty() || encryptedPassword.empty()) return {};
+        const auto bytes = std::to_string(encryptedAccount.size()) + ":" + encryptedAccount + encryptedPassword;
+        unsigned char digest[32];
+#ifdef __APPLE__
+        CC_SHA256(bytes.data(), static_cast<CC_LONG>(bytes.size()), digest);
+#else
+        SHA256(reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size(), digest);
+#endif
+        constexpr char hex[] = "0123456789abcdef";
+        std::string key;
+        key.reserve(64);
+        for (const auto byte : digest)
+        {
+            key += hex[byte >> 4];
+            key += hex[byte & 15];
+        }
+        return key;
+    }
+
+    static long long NowMicros()
+    {
+        return std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+    }
+
+    static fs::path DormitoryGuardPath()
+    {
+        const auto root = GetConfigPath().parent_path();
+        return root.empty() ? fs::path{} : root / "dormitory-auth.json";
+    }
+
+    DormitoryGuard ReadDormitoryGuard(const std::string& key)
+    {
+        nlohmann::json data;
+        if (key.empty() || !JsonStore::Read(DormitoryGuardPath(), data) || !data.is_object() ||
+            data["key"] != key || !data["at"].is_number_integer()) return {};
+        const auto at = data["at"].get<long long>();
+        if (at <= 0) return {};
+        DormitoryGuard guard;
+        if (data["result"] == "credentials") guard.failure = Failure::Credentials;
+        else if (data["result"] == "restricted") guard.failure = Failure::AccountRestricted;
+        else if (data["result"] == "accepted")
+        {
+            guard.accepted = true;
+            const auto age = NowMicros() - at;
+            if (age >= 0 && age < 60'000'000)
+                guard.retryAfter = 60 - static_cast<int>(age / 1'000'000);
+        }
+        else if (data["result"] == "server")
+        {
+            const auto age = NowMicros() - at;
+            if (age < 0 || age >= 120'000'000) return {};
+            guard.failure = Failure::Server;
+            guard.retryAfter = 120 - static_cast<int>(age / 1'000'000);
+        }
+        else return {};
+        guard.revision = std::to_string(at);
+        return guard;
+    }
+
+    // Called only inside the authentication lock. Store no response or user
+    // identifiers. An existing session cannot prove the saved password worked.
+    static void RecordDormitoryResult(const std::string& key, const Result& result)
+    {
+        if (key.size() != 64 || key.find_first_not_of("0123456789abcdef") != std::string::npos ||
+            result.alreadyOnline) return;
+        const char* outcome;
+        if (result.ok && result.failure == Failure::None) outcome = "accepted";
+        else if (result.failure == Failure::Credentials) outcome = "credentials";
+        else if (result.failure == Failure::AccountRestricted) outcome = "restricted";
+        else if (result.failure == Failure::Server)
+        {
+            const auto prior = ReadDormitoryGuard(key).failure;
+            if (prior == Failure::Credentials || prior == Failure::AccountRestricted) return;
+            outcome = "server";
+        }
+        else return;
+        const nlohmann::json receipt{{"key", key}, {"at", NowMicros()}, {"result", outcome}};
+        std::string error;
+        if (!JsonStore::AtomicReplacePrivateFile(DormitoryGuardPath(), receipt.dump(), error))
+            History::Record("auth-guard", "宿舍认证结果未能同步", "请检查本机数据目录的写入权限");
+    }
+
     Observation::InternetResult Probe(const Operation::Cancelled& cancelled, const Observation::Environment& env)
     {
         Status::SetMonitoring(0, Status::Get().powerSaving, true);
@@ -74,6 +164,19 @@ namespace Auth
         return result;
     }
 
+    // The resident may have completed its observations just before a separate
+    // --saved operation finished. Recheck under the same cross-process lock,
+    // including portals first identified while the tunnel is paused.
+    static bool DeferDormitory(Verified& result, const Route& route, const Observation::Campus& campus, bool manual)
+    {
+        if (manual || campus.portal != Observation::Portal::Dormitory) return false;
+        const auto guard = ReadDormitoryGuard(route.savedCredentialKey);
+        if (guard.failure == Failure::None && guard.retryAfter == 0) return false;
+        result.dormitoryDeferred = true;
+        result.auth = Failed(guard.accepted ? Failure::Busy : guard.failure);
+        return true;
+    }
+
 #ifdef __APPLE__
     static void AuthenticateOnPhysicalRoute(Verified& result, const Route& route,
         const std::string& account, const std::string& password, bool manual,
@@ -96,9 +199,12 @@ namespace Auth
         {
             case ProxyAuth::DirectAction::Login:
                 context = campus;
+                if (DeferDormitory(result, route, campus, manual)) break;
                 Status::SetRetry("Quantumult X 已暂停，正在直连认证");
                 result.sessionUncertain = false;
                 result.auth = Authenticate(account, password, campus, cancelled, manual);
+                if (campus.portal == Observation::Portal::Dormitory && !cancelled())
+                    RecordDormitoryResult(route.savedCredentialKey, result.auth);
                 break;
             case ProxyAuth::DirectAction::Online:
                 context = campus;
@@ -192,6 +298,7 @@ namespace Auth
     {
         Verified result;
         auto context = initialCampus;
+        result.portal = context.portal;
         Auth::Attempt attempt(GetConfigPath().parent_path());
         if (!attempt.Acquired())
         {
@@ -205,6 +312,7 @@ namespace Auth
             result.auth = Failed(Failure::Cancelled);
             return result;
         }
+        if (DeferDormitory(result, route, context, manual)) return result;
         Status::SetState(Status::State::Authenticating, "正在重新确认校园门户…");
         Status::SetRetry(manual ? "手动认证中" : "自动认证中");
         History::Record("auth-start", manual ? "手动认证已开始" : "自动认证已开始", "正在重新确认当前深大门户");
@@ -213,17 +321,30 @@ namespace Auth
             result.auth = Failed(Auth::Failure::NotCampus);
             result.sessionUncertain = context.Confirmed();
         }
-        else result.auth = Authenticate(account, password, context, cancelled, manual);
+        else
+        {
+            result.auth = Authenticate(account, password, context, cancelled, manual);
+            if (context.portal == Observation::Portal::Dormitory && !cancelled())
+                RecordDormitoryResult(route.savedCredentialKey, result.auth);
+        }
         if ((result.auth.ok || result.auth.alreadyOnline) && !cancelled())
             VerifyInternet(result, route, context, cancelled);
 #ifdef __APPLE__
         const bool acceptedButOffline = result.auth.ok &&
             result.current.state != Observation::Internet::Online && result.direct.state != Observation::Internet::Online;
-        if (allowPause && (ProxyAuth::Retryable(result.auth.failure) || acceptedButOffline) && !cancelled())
+        // The dorm request is already bound to the physical interface. Neither
+        // a server reply nor a pending activation warrants resending credentials.
+        const bool dormReply = context.portal == Observation::Portal::Dormitory &&
+            result.auth.failure != Failure::Transport && result.auth.failure != Failure::NotCampus;
+        const bool unavailable = context.portal != Observation::Portal::Teaching &&
+            EPortal::ServiceUnavailable(context.dormServiceStatus);
+        if (allowPause && !dormReply && !unavailable &&
+            (ProxyAuth::Retryable(result.auth.failure) || acceptedButOffline) && !cancelled())
         {
             // After an accepted request, require fresh evidence of an unauthenticated session
             // before sending a second login, even when the first request was manual.
             RetryWithoutTunnel(result, route, account, password, manual && !acceptedButOffline, context, hint);
+            result.portal = context.portal;
             if (result.pauseAttempted && (result.auth.ok || result.auth.alreadyOnline) &&
                 !result.restoreFailed && !cancelled())
                 VerifyInternet(result, route, context, cancelled);

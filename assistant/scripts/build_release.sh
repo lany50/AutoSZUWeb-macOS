@@ -16,7 +16,10 @@ RESOURCES="$ROOT_DIR/Resources"
 
 INSTALL_FLAG="${1:-}"
 MONOREPO="$(dirname "$ROOT_DIR")"
+ENGINE_VERSION=""
 if [[ -f "$MONOREPO/src-tree/include/app_version.h" && -f "$MONOREPO/tools/macos-toolchain.sh" ]]; then
+  ENGINE_VERSION="$(sed -nE 's/.*String[[:space:]]*=[[:space:]]*"([0-9]+\.[0-9]+\.[0-9]+(-szu)?)".*/\1/p' "$MONOREPO/src-tree/include/app_version.h")"
+  [[ -n "$ENGINE_VERSION" ]] || { echo "Cannot identify the embedded network engine version" >&2; exit 1; }
   # Capture provenance for releases built from a clean Git checkout.
   SOURCE_COMMIT=""
   if git -C "$MONOREPO" rev-parse --verify HEAD >/dev/null 2>&1 && [[ -z "$(git -C "$MONOREPO" status --porcelain)" ]]; then
@@ -76,6 +79,12 @@ test -x "$RELEASE_APP/Contents/Frameworks/Sparkle.framework/Sparkle"
 # 资源是在 Xcode 签名之后加进去的，必须重签，否则 CodeResources 与内容不一致。
 echo "==> [4/5] Re-signing and verifying..."
 # Xcode may reuse the built property list across invocations.
+if /usr/bin/plutil -extract SZUEngineVersion raw "$RELEASE_APP/Contents/Info.plist" >/dev/null 2>&1; then
+  /usr/bin/plutil -remove SZUEngineVersion "$RELEASE_APP/Contents/Info.plist"
+fi
+if [[ -n "$ENGINE_VERSION" ]]; then
+  /usr/bin/plutil -insert SZUEngineVersion -string "$ENGINE_VERSION" "$RELEASE_APP/Contents/Info.plist"
+fi
 if /usr/bin/plutil -extract SZUSourceRevision raw "$RELEASE_APP/Contents/Info.plist" >/dev/null 2>&1; then
   /usr/bin/plutil -remove SZUSourceRevision "$RELEASE_APP/Contents/Info.plist"
 fi

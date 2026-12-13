@@ -55,6 +55,15 @@ namespace
 
     void TestCliParsing()
     {
+        for (std::string operation : {"compare-campus", "sync-campus"})
+        {
+            const auto p = Cli::Parse({"--cli", "config", operation, "--json"});
+            Check(p.action == Cli::Action::Command && p.json && p.command == "config " + operation &&
+                p.account.empty() && p.password.empty() &&
+                Cli::Parse({"--cli", "config", operation, "--account", "112233", "--json"}).action == Cli::Action::UsageError &&
+                Cli::Parse({"--cli", "config", operation}).action == Cli::Action::UsageError,
+                "campus comparison requires structured pipe input, never credentials as arguments");
+        }
         Check(Cli::Parse({"--version"}).action == Cli::Action::Version,
               "cli: --version selects Version action");
         {

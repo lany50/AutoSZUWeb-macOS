@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UserNotifications
 
 @MainActor
 final class SZUAppDelegate: NSObject, NSApplicationDelegate {
@@ -54,9 +55,50 @@ final class SZUAppDelegate: NSObject, NSApplicationDelegate {
                $0.processIdentifier != ProcessInfo.processInfo.processIdentifier
            }) { NSApp.terminate(nil); return }
 
+        UNUserNotificationCenter.current().delegate = self
+        if session.manager.settings.finderHotkey, !AssistantShortcuts.shared.configureHotkey(enabled: true) {
+            session.manager.settings.finderHotkey = false
+            session.manager.inform("全局快捷键已被占用，已关闭 ⌥⌘F")
+        }
+        if session.defaults.bool(forKey: DesktopAgenda.preferenceKey) {
+            DesktopAgenda.shared.setVisible(true, session: session)
+        }
         SoftwareUpdates.shared.start()
         session.network.start()
         Task { await session.startOnce() }
+    }
+}
+
+extension SZUAppDelegate: UNUserNotificationCenterDelegate {
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification, withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .sound])
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
+        defer { completionHandler() }
+        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else { return }
+        let info = response.notification.request.content.userInfo
+        let row = info["rowID"] as? String
+        let owner = info["owner"] as? String
+        let finder = info["finderID"] as? String
+        let shuttle = info["shuttleID"] as? String
+        Task { @MainActor in
+            guard !AppRuntime.isIsolated, let session = Self.session else { return }
+            if shuttle != nil {
+                session.shuttle.mapOpen = false
+                session.open(.shuttle)
+                return
+            }
+            await session.startOnce()
+            if let finder {
+                session.manager.finder.openNotice(finder)
+                session.open(.finder)
+            } else if let row, let owner {
+                session.open(.myReservations, rowID: session.manager.verifiedNotificationRow(row, owner: owner))
+            }
+        }
     }
 }
 
@@ -119,7 +161,7 @@ struct SZUReservationAssistantApp: App {
         MenuBarExtra(isInserted: $showsMenuItem) {
             MenuBarPopoverView(session: session)
         } label: {
-            if let emblem = SZUMenuBarIcon.emblem(for: session.network.snapshot.state) {
+            if let emblem = SZUMenuBarIcon.emblem(for: session.network.snapshot.state, countdown: session.shuttle.chip ?? session.manager.menuCountdown) {
                 Image(nsImage: emblem)
             } else {
                 Image(systemName: "graduationcap").accessibilityLabel("深大助手")
@@ -155,10 +197,27 @@ private enum WorkspacePreview {
         session.manager.selectedLibraryDate = tomorrow
         session.manager.selectedSportsDate = tomorrow
         await session.startOnce()
+        if session.tab == .agenda || surface == "desktop" {
+            let day = CommunityScheduleClock.calendar.startOfDay(for: Date())
+            session.manager.agenda.replace([
+                .init(title: "综合英语（示例）", location: "教学楼 201", start: day.addingTimeInterval(8 * 3600),
+                      end: day.addingTimeInterval(9 * 3600 + 35 * 60)),
+                .init(title: "小组讨论（示例）", location: "粤海校区", start: day.addingTimeInterval(19 * 3600),
+                      end: day.addingTimeInterval(20 * 3600 + 30 * 60))
+            ])
+            session.manager.agenda.buffer = 10
+        }
+        if session.tab == .shuttle { session.shuttle.preview() }
         let capturePath = environment["SZU_PANEL_PREVIEW_CAPTURE"]
         let show = capturePath == nil
         let window: NSWindow
         switch surface {
+        case "desktop":
+            let host = NSHostingController(rootView: DesktopAgendaCard(session: session))
+            window = NSWindow(contentViewController: host)
+            window.styleMask = [.borderless]
+            window.setContentSize(DesktopAgenda.size)
+            window.title = "深大助手桌面卡片"
         case "quick":
             let host = NSHostingController(rootView: MenuBarPopoverView(session: session).background(.background))
             window = NSWindow(contentViewController: host)

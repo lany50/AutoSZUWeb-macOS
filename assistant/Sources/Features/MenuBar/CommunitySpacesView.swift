@@ -3,6 +3,13 @@ import SwiftUI
 
 /// Two destinations on every window size: choose a room, then use the full content area for its timetable.
 struct CommunitySpacesView: View {
+    var manager: ReservationManager? = nil
+    @State private var route: CommunityRoute?
+    init(manager: ReservationManager? = nil, route: CommunityRoute? = nil) {
+        self.manager = manager
+        _selection = State(initialValue: route?.venue.id)
+        _route = State(initialValue: route)
+    }
     @Environment(\.communityRefreshID) private var refreshID
     @State private var community: String?
     @State private var kind: String?
@@ -153,6 +160,7 @@ struct CommunitySpacesView: View {
                 HStack {
                     Button {
                         showsRoomInfo = false
+                        route = nil
                         selection = nil
                     } label: { Label("返回场地", systemImage: "chevron.left") }
                     .buttonStyle(.borderless).keyboardShortcut(.cancelAction)
@@ -175,7 +183,7 @@ struct CommunitySpacesView: View {
             }.padding(.horizontal, 18).padding(.vertical, 12)
             Divider()
             if let venue = room.venue {
-                CommunitySpaceTimesView(venue: venue).id(venue.id)
+                CommunitySpaceTimesView(venue: venue, manager: manager, route: route).id(venue.id)
             } else {
                 VStack(alignment: .leading, spacing: 10) {
                     Label(loading ? "正在连接学校服务…" : "实时余量暂不可用", systemImage: "clock")

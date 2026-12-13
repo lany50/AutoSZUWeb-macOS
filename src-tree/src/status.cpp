@@ -45,7 +45,10 @@ namespace Status
         if (state == State::Online && gSnapshot.state != State::Online)
             gSnapshot.onlineSince = static_cast<long long>(std::time(nullptr));
         else if (state != State::Online)
+        {
             gSnapshot.onlineSince = 0;
+            gSnapshot.campusVerifiedAt = 0;
+        }
         gSnapshot.state = state;
         gSnapshot.detail = detail;
     }
@@ -55,6 +58,12 @@ namespace Status
         Change change;
         gSnapshot.latencyMs = milliseconds;
         gSnapshot.lastCheckTime = static_cast<long long>(std::time(nullptr));
+    }
+
+    void SetCampusVerifiedAt(long long timestamp)
+    {
+        Change change;
+        gSnapshot.campusVerifiedAt = gSnapshot.state == State::Online && timestamp > 0 ? timestamp : 0;
     }
 
     void SetAutoAuth(bool enabled)
@@ -76,6 +85,7 @@ namespace Status
         gSnapshot.detail = detail;
         ++gSnapshot.authCount;
         gSnapshot.onlineSince = 0;
+        gSnapshot.campusVerifiedAt = 0;
     }
 
     void SetChangeCallback(std::function<void()> callback)
@@ -145,13 +155,27 @@ namespace Status
     void SetNetwork(const std::string& label, const std::string& ip)
     {
         Change change;
+        if (label != gSnapshot.networkLabel || ip != gSnapshot.currentIp)
+            gSnapshot.campusVerifiedAt = 0;
         gSnapshot.networkLabel = label;
         gSnapshot.currentIp = ip;
     }
-    void SetRetry(const std::string& text)
+    void SetRetry(const std::string& text, bool blocked)
     {
         Change change;
         gSnapshot.retryText = text;
+        gSnapshot.retryBlocked = blocked;
+    }
+    void CredentialsChanged()
+    {
+        Change change;
+        gSnapshot.lastAuthTime.clear();
+        gSnapshot.lastAuthMethod.clear();
+        gSnapshot.lastAuthIp.clear();
+        gSnapshot.lastAuthOk = false;
+        gSnapshot.retryBlocked = false;
+        gSnapshot.retryText = "校园网账号已更新，正在检查网络";
+        gSnapshot.detail.clear();
     }
     void RequestDiagnostic()
     {

@@ -240,7 +240,24 @@ int main()
             "a full Dr.COM session can select dorm without the page only on an independently confirmed campus");
         Check(IdentifyPortal(true, {}, offline, {}).session == Session::Offline &&
               IdentifyPortal(true, {}, online, {}).session == Session::Online,
-            "the original port 801 fingerprint independently corroborates both dorm session states");
+            "the SZU page configuration on port 801 corroborates both dorm session states");
+        const auto terminal = response(R"(dr1003({"result":0,"v46ip":"172.19.3.4","ss5":"10.9.8.7","v4ip":"192.168.0.2","ss4":"0a:0b:0c:0d:0e:0f"}))");
+        const auto dorm = IdentifyPortal(true, {}, terminal, teaching, Portal::Dormitory);
+        Check(dorm.dormUserIp == "172.19.3.4" && dorm.dormUserMac == "0a0b0c0d0e0f",
+            "NAT: the fresh Dr.COM address and normalized MAC follow the desktop login page");
+        const auto other = IdentifyPortal(true, {}, terminal, teaching, Portal::Teaching);
+        Check(other.portal == Portal::Teaching && other.dormUserIp.empty() && other.dormUserMac.empty(),
+            "a teaching redirect overrides reachable dorm settings and discards dorm terminal fields");
+        const auto loginPage = response("<html><head><title>portal</title><!--Dr.COMWebLoginID_0.htm-->"
+            "<script src=\"a41.js\"></script></head><script>var ss3='AC130304';ss4=\"0A0B0C0D0E0F\";</script></html>");
+        const auto shortReply = IdentifyPortal(true, loginPage, offline, {});
+        Check(shortReply.dormUserIp == "172.19.3.4" && shortReply.dormUserMac == "0A0B0C0D0E0F",
+            "a short offline reply gets terminal details from the recognized login page");
+        const auto bad = response(R"(dr1003({"result":0,"v4ip":"10.0.0.1&foo=x","ss5":1,"ss4":"abcdefg12345","ss3":"notanip!"}))");
+        const auto invalid = IdentifyPortal(true, response("<html>var v4ip='10.1.2.3';</html>"), bad, {});
+        Check(invalid.dormUserIp.empty() && invalid.dormUserMac.empty() &&
+              IdentifyPortal(true, {}, offline, {}).dormUserIp.empty(),
+            "terminal details cannot leak across cycles or come from malformed fields or unrelated HTML");
         Check(IdentifyPortal(false, page, offline, {}).portal == Portal::None &&
               IdentifyPortal(false, {}, offline, teaching).portal == Portal::Teaching,
             "a vendor page alone cannot establish SZU identity and generic offline JSON cannot select dorm");

@@ -137,6 +137,7 @@ public final class LiveSportsProvider: SportsProviderProtocol, Sendable {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = CommunityScheduleClock.calendar.timeZone
         formatter.dateFormat = "yyyy-MM-dd"
         guard let effectiveDate = formatter.date(from: dateText) else {
             throw ProviderError.parseError("官网返回的预约日期无效")
@@ -256,34 +257,61 @@ public final class LiveSportsProvider: SportsProviderProtocol, Sendable {
         )
     }
 
+    /// Both the order list and the independent payment check must see the same full set of IDs.
+    static func orderRows(fetch: (Int, Int) async throws -> Data) async throws -> [[String: Any]] {
+        let invalid = ProviderError.parseError("体育预约记录不完整，已保留上次同步结果。")
+        var pages = ReservationHistoryPages(pageSize: 50)
+        var rows: [[String: Any]] = []
+        while true {
+            try Task.checkCancellation()
+            let data = try await fetch(pages.number, pages.pageSize)
+            guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw invalid }
+            let table = (root["datas"] as? [String: Any])?["myBookingInfo"] as? [String: Any] ?? root
+            guard let page = table["rows"] as? [[String: Any]] else { throw invalid }
+            var total: Int?
+            if let raw = table["totalSize"] ?? table["total"] ?? table["totalCount"] {
+                guard let value = stringValue(raw).flatMap(Int.init) else { throw invalid }
+                total = value
+            }
+            let complete = try pages.isComplete(ids: page.map { stringValue($0["WID"]) ?? "" }, total: total)
+            rows.append(contentsOf: page)
+            if complete { return rows }
+        }
+    }
+
+    static func submissionDate(_ text: String?) -> Date? {
+        guard let text, !text.isEmpty else { return nil }
+        if [10, 13].contains(text.count), text.allSatisfy(\.isNumber), let epoch = Double(text) {
+            return Date(timeIntervalSince1970: text.count == 13 ? epoch / 1000 : epoch)
+        }
+        return FlexibleICTimestamp.parseDateString(text)
+    }
+
     public func fetchMyReservations() async throws -> [MyReservationItem] {
         let expectedAccount = await identityReader()?.userId
         let url = try endpointURL("modules/myBooking/myBookingInfo.do")
-        let data = try await performFormPOST(url: url, params: ["pageNumber": "1", "pageSize": "50"])
-        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw ProviderError.parseError("体育预约记录解析失败")
+        let rows = try await Self.orderRows { number, size in
+            try await performFormPOST(url: url, params: ["pageNumber": String(number), "pageSize": String(size)])
         }
-        let table = (root["datas"] as? [String: Any])?["myBookingInfo"] as? [String: Any]
-        guard let rows = (table?["rows"] ?? root["rows"]) as? [[String: Any]] else {
-            throw ProviderError.parseError("未能读取体育预约列表，已保留上次记录")
-        }
-        return rows.enumerated().map { idx, row in
-            let wid = Self.stringValue(row["WID"]) ?? "sports-\(idx)"
+        return rows.map { row in
+            let wid = Self.stringValue(row["WID"]) ?? ""
             let sportName = Self.stringValue(row["XMDM_DISPLAY"]) ?? Self.stringValue(row["XMMC"]) ?? "体育场馆"
             let venueName = Self.stringValue(row["CGDM_DISPLAY"]) ?? Self.stringValue(row["CGMC"]) ?? ""
             let courtName = Self.stringValue(row["CDMC"]) ?? Self.stringValue(row["CDWID_DISPLAY"]) ?? ""
             let dateText = Self.stringValue(row["YYRQ"]) ?? ""
             let timeRange = Self.stringValue(row["KYYSJD"]) ?? Self.stringValue(row["YYSJD"]) ?? Self.stringValue(row["YYSJ"]) ?? ""
             let price = Self.extractPriceText(from: row)
-            let sfzf = Self.stringValue(row["SFZF"]) ?? ""
             let yyzt = Self.stringValue(row["YYZT"]) ?? ""
-            let verifyType = Self.stringValue(row["VERIFY_TYPE"]) ?? ""
-
+            let account = Self.stringValue(row["YYRGH"])
+            let accountMatches = expectedAccount?.isEmpty == false && account == expectedAccount
+            let mismatch = account?.isEmpty == false && expectedAccount?.isEmpty == false && !accountMatches
             let status: ReservationRecordStatus = {
-                if yyzt == "CG_QX" || yyzt == "CG_WY" || verifyType == "QX_WZF" { return .cancelled }
+                if mismatch { return .unverified }
+                let state = SportsPaymentService.state(of: row)
+                if state == .cancelled { return .cancelled }
                 if yyzt == "CG_WC" { return .completed }
-                if sfzf == "0" && verifyType == "YY_WZF" { return .pendingPayment }
-                return .upcoming
+                if state == .unpaid { return .pendingPayment }
+                return state == .paid ? .upcoming : .unverified
             }()
 
             let title = [sportName, courtName].filter { !$0.isEmpty }.joined(separator: " · ")
@@ -296,10 +324,10 @@ public final class LiveSportsProvider: SportsProviderProtocol, Sendable {
                 timeRange: timeRange,
                 status: status,
                 priceText: price,
-                paymentOrderID: Self.stringValue(row["WID"]),
-                bookingResourceID: expectedAccount?.isEmpty == false && Self.stringValue(row["YYRGH"]) == expectedAccount &&
-                    Self.stringValue(row["WID"])?.isEmpty == false &&
-                    ((sfzf == "0" && verifyType == "YY_WZF") || (sfzf == "1" && verifyType == "YY_CG"))
+                paymentOrderID: status == .pendingPayment ? wid : nil,
+                ownerMismatch: mismatch,
+                submittedAt: Self.submissionDate(Self.stringValue(row["CJSJ"])),
+                bookingResourceID: accountMatches && [.pendingPayment, .upcoming].contains(status)
                     ? Self.stringValue(row["CDWID"]) : nil,
                 officialURL: SportsVenueSlot.myBookingURL,
                 isMockData: false

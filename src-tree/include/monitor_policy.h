@@ -13,11 +13,11 @@ namespace Monitor
     inline Action Decide(bool enabled, bool manual, const Observation::Campus& campus,
                          const Observation::InternetResult& current,
                          const Observation::InternetResult& direct,
-                         const Auth::RetryPolicy& retry, long long now)
+                         const Auth::RetryPolicy& retry, long long now, bool requireDirect = false)
     {
         if (!enabled && !manual) return Action::Paused;
         if (current.state == Observation::Internet::Online && !manual &&
-            (!DormitoryOffline(campus) || direct.state == Observation::Internet::Online))
+            ((!requireDirect && !DormitoryOffline(campus)) || direct.state == Observation::Internet::Online))
             return Action::Healthy;
         if (!campus.Confirmed()) return Action::Waiting;
         if (direct.state == Observation::Internet::Online && !manual) return Action::PathProblem;

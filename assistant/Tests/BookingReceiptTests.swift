@@ -77,6 +77,28 @@ final class BookingReceiptTests: XCTestCase {
         }
     }
 
+    func testNetworkOnlyRejectsLateHistoryAndStillAllowsManualRefresh() async throws {
+        try await withManager { sports, _, make in
+            let manager = make()
+            await manager.refreshSports()
+            let slot = try XCTUnwrap(manager.sportsState.payload?.slots.first)
+            await sports.setRecords([record(slot)])
+            await sports.succeedHolding(at: .history)
+            let old = Task { await manager.refreshMyReservations() }
+            await sports.waitForHold()
+            manager.settings.backgroundMode = .networkOnly
+            await manager.configureBackground()
+            XCTAssertFalse(manager.isRefreshingReservations)
+            await sports.release()
+            await old.value
+            XCTAssertTrue(manager.staleReservationSources.contains(.sports))
+            XCTAssertTrue(manager.unpaidSportsOrders.isEmpty)
+            await manager.refreshMyReservations()
+            XCTAssertFalse(manager.staleReservationSources.contains(.sports))
+            XCTAssertEqual(manager.unpaidSportsOrders.count, 1)
+        }
+    }
+
     private func record(_ slot: SportsVenueSlot, resource: String? = "court-id", status: ReservationRecordStatus = .pendingPayment,
                         date: String? = nil, time: String? = nil, id: String = "order") -> MyReservationItem {
         .init(id: id, system: .sports, title: slot.courtNumber, location: slot.venueName, dateText: date ?? slot.dateText,

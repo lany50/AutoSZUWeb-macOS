@@ -18,6 +18,14 @@ capture_screen() {
   test -s "$OUTPUT/$name.png"
   echo "$OUTPUT/$name.png"
 }
+capture_screen shuttle 1 荔园小巴 980 light 0
+capture_screen shuttle-compact 1 荔园小巴 515 dark 0
+capture_screen shuttle-quick quick 荔园小巴 980 light 0
+capture_screen desktop desktop 日程 980 light 0
+capture_screen finder 1 找空位 1020 light 0
+capture_screen finder-compact 1 找空位 515 dark 0
+capture_screen agenda 1 日程 980 light 0
+capture_screen agenda-compact 1 日程 515 dark 0
 capture_screen quick quick 图书馆 980 light 0
 capture_screen library 1 图书馆 980 light 1
 capture_screen library-compact 1 图书馆 515 dark 1
@@ -28,4 +36,6 @@ capture_screen community-compact 1 学生社区空间 515 dark 1
 capture_screen orders 1 我的预约 980 light 0
 capture_screen orders-compact 1 我的预约 515 dark 0
 capture_screen campus 1 校园网 980 dark 0
+capture_screen campus-password 1 校园网 980 dark 1
+capture_screen campus-password-compact 1 校园网 515 light 1
 capture_screen settings settings 图书馆 980 light 0

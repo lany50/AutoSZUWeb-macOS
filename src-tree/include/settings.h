@@ -24,6 +24,11 @@ namespace Settings
         std::optional<int> stableInterval;
     };
     Summary ReadSummary(const std::filesystem::path& path);
+    enum class CampusPassword { Unavailable, DifferentCard, Matches, Differs, Updated };
+    // Compare locally. Only explicit confirmation may update the existing
+    // password, and only for the exact same campus card (never the suffix).
+    CampusPassword CheckCampusPassword(const std::filesystem::path& path,
+        const std::string& card, const std::string& password, bool apply);
     Preferences ReadPreferences(const std::filesystem::path& path);
     // Blank fields preserve existing ciphertext; no network requests are made.
     bool Save(const std::filesystem::path& path, const std::string& account,

@@ -1,6 +1,12 @@
 import Foundation
 import Observation
 
+public enum BackgroundMode: String, CaseIterable, Sendable {
+    case full = "完整"
+    case energySaving = "节能"
+    case networkOnly = "仅校园网"
+}
+
 public enum LinkOpenBehavior: String, CaseIterable, Identifiable, Codable, Sendable {
     case builtInWebView
     case defaultBrowser
@@ -41,6 +47,31 @@ public enum PrototypeStateSimulation: String, CaseIterable, Identifiable, Sendab
 @Observable
 public final class SettingsStore {
     private let defaults: UserDefaults
+    var preferencesDefaults: UserDefaults { defaults }
+
+    public var backgroundMode: BackgroundMode {
+        didSet { defaults.set(backgroundMode.rawValue, forKey: Keys.backgroundMode) }
+    }
+
+    public var requireFullDuration: Bool {
+        didSet { defaults.set(requireFullDuration, forKey: Keys.requireFullDuration) }
+    }
+
+    public var reminderLeadMinutes: Int {
+        didSet { defaults.set(reminderLeadMinutes, forKey: Keys.reminderLeadMinutes) }
+    }
+
+    public var endReminderEnabled: Bool {
+        didSet { defaults.set(endReminderEnabled, forKey: Keys.endReminderEnabled) }
+    }
+
+    public var showCountdown: Bool {
+        didSet { defaults.set(showCountdown, forKey: Keys.showCountdown) }
+    }
+
+    public var finderHotkey: Bool {
+        didSet { defaults.set(finderHotkey, forKey: Keys.finderHotkey) }
+    }
 
     public var defaultCampus: Campus {
         didSet { defaults.set(defaultCampus.rawValue, forKey: Keys.defaultCampus) }
@@ -108,6 +139,12 @@ public final class SettingsStore {
     public var sportsSimulation: PrototypeStateSimulation = .normal
 
     private enum Keys {
+        static let backgroundMode = "settings.backgroundMode"
+        static let requireFullDuration = "settings.requireFullDuration"
+        static let reminderLeadMinutes = "settings.reminderLeadMinutes"
+        static let endReminderEnabled = "settings.endReminderEnabled"
+        static let showCountdown = "settings.showCountdown"
+        static let finderHotkey = "settings.finderHotkey"
         static let defaultCampus = "settings.defaultCampus"
         static let linkOpenBehavior = "settings.linkOpenBehavior"
         static let autoRefreshMinutes = "settings.autoRefreshMinutes"
@@ -122,6 +159,12 @@ public final class SettingsStore {
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        backgroundMode = defaults.string(forKey: Keys.backgroundMode).flatMap(BackgroundMode.init(rawValue:)) ?? .full
+        requireFullDuration = defaults.bool(forKey: Keys.requireFullDuration)
+        reminderLeadMinutes = defaults.object(forKey: Keys.reminderLeadMinutes) as? Int ?? 15
+        endReminderEnabled = defaults.bool(forKey: Keys.endReminderEnabled)
+        showCountdown = defaults.object(forKey: Keys.showCountdown) as? Bool ?? true
+        finderHotkey = defaults.bool(forKey: Keys.finderHotkey)
         let savedCampus = defaults.string(forKey: Keys.defaultCampus).flatMap(Campus.init(rawValue:)) ?? .yuehai
         let savedLink = defaults.string(forKey: Keys.linkOpenBehavior).flatMap(LinkOpenBehavior.init(rawValue:)) ?? .builtInWebView
         let savedInterval = defaults.object(forKey: Keys.autoRefreshMinutes) as? Int ?? 10

@@ -1,4 +1,6 @@
 #include "app_ui.h"
+#include "app_version.h"
+#include "eportal_request.h"
 #include "eportal_response.h"
 #include "network.h"
 #include "status.h"
@@ -9,6 +11,7 @@
 
 #include <curl/curl.h>
 #include <nlohmann/json.hpp>
+#include <cstdlib>
 #include <string>
 
 bool IsFirstBoot();
@@ -70,20 +73,19 @@ namespace
         outcome.failure = Auth::Failure::Protocol;
         CURL* curl = curl_easy_init();
         if (!curl) { outcome.message = "curl 初始化失败"; return outcome; }
-        char* user = curl_easy_escape(curl, account.c_str(), static_cast<int>(account.size()));
-        char* pass = curl_easy_escape(curl, password.c_str(), static_cast<int>(password.size()));
-        if (!user || !pass)
+        const auto url = EPortal::LoginUrl(curl, account, password, context.dormUserIp,
+                                          context.dormUserMac, arc4random_uniform(10000));
+        if (url.empty())
         {
-            curl_free(user); curl_free(pass); curl_easy_cleanup(curl);
+            curl_easy_cleanup(curl);
             outcome.message = "宿舍区请求参数编码失败";
             return outcome;
         }
-        const std::string url = "http://172.30.255.42:801/eportal/portal/login?user_account=%2C0%2C"
-            + std::string(user) + "&user_password=" + pass;
-        curl_free(user); curl_free(pass);
         auto* resolves = Observation::ConfigureDirect(curl, context.env);
         std::string body;
         curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+        curl_easy_setopt(curl, CURLOPT_REFERER, "http://172.30.255.42/");
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, (std::string("AutoSZUWeb/") + AppVersion::String).c_str());
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
         curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 3L);
@@ -99,34 +101,20 @@ namespace
             outcome.failure = Auth::Failure::Cancelled;
             outcome.message = Auth::FailureName(outcome.failure);
         }
+        else if (EPortal::ServiceUnavailable(status))
+        {
+            outcome.failure = Auth::Failure::Server;
+            outcome.message = "认证服务 HTTP " + std::to_string(status);
+        }
         else if (code != CURLE_OK)
         {
             outcome.failure = Auth::Failure::Transport;
             outcome.message = "宿舍区请求失败：" + std::string(curl_easy_strerror(code));
         }
-        else if (status >= 500)
-        {
-            outcome.failure = Auth::Failure::Server;
-            outcome.message = "认证服务 HTTP " + std::to_string(status);
-        }
         else if (status != 200)
             outcome.message = "认证接口返回 HTTP " + std::to_string(status);
         else
-        {
-            try
-            {
-                const auto start = body.find('('), end = body.rfind(')');
-                const auto response = nlohmann::json::parse(
-                    start != std::string::npos && end != std::string::npos && end > start
-                        ? body.substr(start + 1, end - start - 1) : body);
-                EPortal::ReadOutcome(response, outcome);
-            }
-            catch (...)
-            {
-                outcome.message = "宿舍区响应格式异常，未将响应正文写入日志";
-                outcome.failure = Auth::Failure::Protocol;
-            }
-        }
+            EPortal::ReadOutcome(EPortal::LoginResponse(body), outcome);
         curl_easy_cleanup(curl);
         curl_slist_free_all(resolves);
         return outcome;
@@ -181,15 +169,19 @@ Auth::Result Authenticate(const std::string& account, const std::string& passwor
         result.message = Auth::FailureName(result.failure);
         return result;
     }
-    if (checked.acId.empty() && !context.acId.empty()) checked.acId = context.acId;
-    if (checked.redirectUrl.empty() && !context.redirectUrl.empty()) checked.redirectUrl = context.redirectUrl;
+    const bool dorm = checked.portal == Observation::Portal::Dormitory;
+    if (!dorm)
+    {
+        if (checked.acId.empty() && !context.acId.empty()) checked.acId = context.acId;
+        if (checked.redirectUrl.empty() && !context.redirectUrl.empty()) checked.redirectUrl = context.redirectUrl;
+    }
     if (!manual && checked.session == Observation::Session::Online)
     {
         result.alreadyOnline = true;
         result.message = "门户会话已经在线，正在复查外网";
         return result;
     }
-    if ((!manual && checked.session == Observation::Session::Unknown) ||
+    if (dorm || (!manual && checked.session == Observation::Session::Unknown) ||
         (manual && checked.session == Observation::Session::Online))
     {
         // A manual click can be an attempt to repair a broken data path. A timeout
@@ -207,7 +199,16 @@ Auth::Result Authenticate(const std::string& account, const std::string& passwor
             result.message = "物理网络已可上网，正在复查默认出口";
             return result;
         }
-        if (direct.state != Observation::Internet::Captive || !direct.campusIntercept)
+        if (dorm && EPortal::ServiceUnavailable(checked.dormServiceStatus))
+        {
+            result.method = "ePortal(宿舍区)";
+            result.failure = Auth::Failure::Server;
+            result.message = "宿舍区认证服务 HTTP " + std::to_string(checked.dormServiceStatus) +
+                "，未提交账号密码";
+            return result;
+        }
+        if (checked.session != Observation::Session::Offline &&
+            (direct.state != Observation::Internet::Captive || !direct.campusIntercept))
         {
             if (checked.session == Observation::Session::Online)
             {
@@ -225,8 +226,17 @@ Auth::Result Authenticate(const std::string& account, const std::string& passwor
             if (!direct.redirectUrl.empty()) checked.redirectUrl = direct.redirectUrl;
         }
     }
-    if (checked.portal == Observation::Portal::Dormitory)
+    if (dorm)
+    {
+        if (!EPortal::ValidUserIp(checked.dormUserIp) ||
+            (!checked.dormUserMac.empty() && !EPortal::ValidUserMac(checked.dormUserMac)))
+        {
+            result.failure = Auth::Failure::SessionChanged;
+            result.message = "宿舍门户未提供有效的校园网地址，未提交账号密码，请稍后重新检查";
+            return result;
+        }
         result = LoginDormitory(account, password, checked, stale);
+    }
     else
     {
         result.method = "SRun(教学区)";

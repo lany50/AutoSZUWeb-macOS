@@ -25,13 +25,13 @@ public final class SportsPaymentService: SportsPaymentProviding {
     // MARK: - Orders
 
     private func orderRows() async throws -> [[String: Any]] {
-        let data = try await post("\(baseURL)/modules/myBooking/myBookingInfo.do", body: "pageSize=50&pageNumber=1")
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let data = root["datas"] as? [String: Any], let table = data["myBookingInfo"] as? [String: Any],
-              let rows = table["rows"] as? [[String: Any]] else {
-            throw SportsPaymentError.invalidResponse("未取得预约列表")
+        do {
+            return try await LiveSportsProvider.orderRows { number, size in
+                try await post("\(baseURL)/modules/myBooking/myBookingInfo.do", body: "pageSize=\(size)&pageNumber=\(number)")
+            }
+        } catch is ProviderError {
+            throw SportsPaymentError.invalidResponse("未取得完整预约列表，请稍后重新核对")
         }
-        return rows
     }
 
     private static func field(_ row: [String: Any], _ key: String) -> String {
@@ -42,8 +42,8 @@ public final class SportsPaymentService: SportsPaymentProviding {
     static func state(of row: [String: Any]) -> SportsPaymentState {
         let status = field(row, "YYZT"), verification = field(row, "VERIFY_TYPE")
         if ["CG_QX", "CG_WY"].contains(status) || verification == "QX_WZF" { return .cancelled }
-        if field(row, "SFZF") == "1", verification != "YY_WZF" { return .paid }
-        if field(row, "SFZF") == "0", verification == "YY_WZF" { return .unpaid }
+        if field(row, "SFZF") == "1", verification == "YY_CG" { return .paid }
+        if field(row, "SFZF") == "0", verification == "YY_WZF", status != "CG_WC" { return .unpaid }
         return .unknown
     }
 

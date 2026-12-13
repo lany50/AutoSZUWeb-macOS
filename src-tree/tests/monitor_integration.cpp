@@ -1,4 +1,5 @@
 #include "monitor_cycle.h"
+#include "dormitory_retry.h"
 #include "monitor_schedule.h"
 #include "proxy_auth.h"
 #include "auth_attempt.h"
@@ -57,6 +58,20 @@ int main()
           withDirectAcId.campus.redirectUrl == "https://net.szu.edu.cn/index_18.html",
         "explicit offline portal session allows automatic authentication and inherits physical captive ac_id");
     direct = {};
+    // A tunnel may come back before the same campus Wi-Fi has recovered.
+    current.state = Observation::Internet::Online;
+    auto recovery = [&] { return Monitor::Observe(true, false, false, campus, retry, sources, true); };
+    portalCalls = directCalls = 0;
+    Check(recovery().action == Monitor::Action::Authenticate && portalCalls == 1 && directCalls == 1,
+          "a proxy 204 after rejoin cannot mask a freshly offline teaching session and failing physical path");
+    campus.session = Observation::Session::Online;
+    Check(recovery().action == Monitor::Action::Uncertain, "proxy alone cannot certify the teaching Wi-Fi after rejoin");
+    direct.state = Observation::Internet::Online;
+    Check(recovery().action == Monitor::Action::Healthy, "the later verified campus cycle can rearm recovery");
+    campus.portal = Observation::Portal::None; directCalls = portalCalls = 0;
+    Check(recovery().action == Monitor::Action::Healthy && directCalls == 0 && portalCalls == 0,
+          "stable hotspot needs no extra portal or physical probes");
+    current = {}; direct = {};
     campus.portal = Observation::Portal::Dormitory;
     campus.session = Observation::Session::Unknown;
     direct.state = Observation::Internet::Captive;
@@ -124,6 +139,43 @@ int main()
             "account or password restrictions survive a freshly confirmed dormitory portal");
     }
     retry.Reset(); cancelled = true;
+    {
+        using Auth::Failure;
+        Monitor::DormitoryRetry dorm;
+        const auto decide = [&](bool manual = false) {
+            return Monitor::Decide(true, manual, campus, current, direct, dorm.policy, now);
+        };
+        const Auth::DormitoryGuard server{Failure::Server, 74, false, "1"};
+        dorm.Sync(server, now);
+        Check(decide() == Monitor::Action::Cooling && dorm.policy.Remaining(now) == 74 &&
+              decide(true) == Monitor::Action::Authenticate,
+              "a manual 503 postpones automatic dorm login for the remaining time only");
+        dorm.Sync(server, now + 5);
+        Check(dorm.policy.Remaining(now + 5) == 69, "the same receipt cannot move the retry deadline");
+        dorm.Sync({Failure::Credentials, 0, false, "2"}, now);
+        Check(decide() == Monitor::Action::NeedUser && decide(true) == Monitor::Action::Authenticate,
+              "an explicit rejection supersedes a 503 cooldown and leaves manual repair available");
+        campus.session = Observation::Session::Online;
+        current.state = Observation::Internet::Online;
+        Check(decide() == Monitor::Action::Healthy && dorm.policy.blocked,
+              "a phone-restored online session is healthy without vouching for a saved password");
+        current = {};
+        campus.session = Observation::Session::Offline;
+        dorm.Sync({Failure::None, 0, true, "3"}, now);
+        Check(decide() == Monitor::Action::Authenticate && dorm.detail.empty(),
+              "the next outage may authenticate after a new acceptance of the saved credential");
+        dorm.policy.Fail(Failure::AccountRestricted, now);
+        dorm.Sync({Failure::None, 0, true, "3"}, now);
+        Check(dorm.policy.blocked, "an old success cannot erase a subsequent account restriction");
+        dorm.Sync({Failure::None, 42, true, "4"}, now);
+        Check(decide() == Monitor::Action::Cooling && dorm.policy.Remaining(now) == 42,
+              "a just accepted manual login releases the restriction but allows activation time");
+        dorm = {};
+        dorm.policy.Fail(Failure::Server, now);
+        dorm.policy.Fail(Failure::Server, now + 120);
+        dorm.Sync({Failure::Server, 120, false, "4"}, now + 120);
+        Check(dorm.policy.Remaining(now + 120) == 240, "shared cooldown preserves the resident's longer backoff");
+    }
     currentCalls = 0;
     Check(cycle().cancelled && currentCalls == 0, "settings event cancels a cycle before probing");
     cancelled = false; cancelDuringPortal = true; directCalls = 0;

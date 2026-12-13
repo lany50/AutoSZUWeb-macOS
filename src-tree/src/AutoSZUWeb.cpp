@@ -18,15 +18,18 @@
 #include "single_instance.h"
 #include "status.h"
 #include "verified_auth.h"
+#include "dormitory_retry.h"
 #include "campus_hint.h"
 #include "proxy_auth.h"
-#include <sys/stat.h>
+#include "config_revision.h"
 
 #include <cstdio>
 
 #ifdef __APPLE__
 #include "commands.h"
 #include "wifi_outage_policy.h"
+#include "wifi_rejoin_followup.h"
+#include <future>
 #include "wifi_recovery.h"
 #include "global_cli.h"
 #include "notify.h"
@@ -67,29 +70,6 @@ namespace
         const char* value = std::getenv("AUTOSZUWEB_EMBEDDED");
         return value && std::string(value) == "1";
     }
-
-    struct FileRevision
-    {
-        ino_t inode = 0;
-        off_t size = 0;
-        timespec modified{};
-        explicit FileRevision(const fs::path& path)
-        {
-            struct stat info{};
-            if (lstat(path.c_str(), &info) == 0)
-            {
-                inode = info.st_ino;
-                size = info.st_size;
-                modified = info.st_mtimespec;
-            }
-        }
-        bool Matches(const fs::path& path) const
-        {
-            const FileRevision current(path);
-            return inode == current.inode && size == current.size &&
-                modified.tv_sec == current.modified.tv_sec && modified.tv_nsec == current.modified.tv_nsec;
-        }
-    };
 
     [[noreturn]] void ExitWithMessage(const std::string& message)
     {
@@ -198,6 +178,26 @@ namespace
     }
 
 #ifdef __APPLE__
+    // Only used during the short observation window after reassociation. No login,
+    // tunnel change, or wireless operation is part of this check.
+    Monitor::Cycle CheckRejoinedCampus(const Observation::Environment& env,
+                                      const Operation::Cancelled& cancelled)
+    {
+        Observation::Campus network; network.env = env;
+        auto current = std::async(std::launch::async, [&] {
+            return Observation::CheckInternet(nullptr, 3000, false, &network, cancelled);
+        });
+        auto direct = std::async(std::launch::async, [&] {
+            return Observation::CheckInternet(&env, 3000, false, &network, cancelled);
+        });
+        Monitor::Cycle result;
+        result.campus = Observation::DetectCampus(env, cancelled);
+        result.current = current.get();
+        result.direct = direct.get();
+        result.cancelled = cancelled() || result.current.cancelled || result.direct.cancelled;
+        return result;
+    }
+
     // Persist the cooldown before any link change so relaunching cannot repeat it.
     bool ReserveWifiRecovery(const fs::path& directory, bool& cooling)
     {
@@ -234,21 +234,26 @@ namespace
 #endif
         FirstBoot = false;
         History::Record("startup", "程序已启动", std::string("版本 ") + AppVersion::String);
-        Auth::RetryPolicy retry;
+        Auth::RetryPolicy ordinaryRetry;
+        Monitor::DormitoryRetry dormRetry;
         Monitor::AdaptiveSchedule schedule;
         Monitor::UncertainSchedule uncertainSchedule;
 #ifdef __APPLE__
         Monitor::WifiOutage wifiOutage;
+        Monitor::WifiRejoinFollowup followup;
+        using Phase = Monitor::WifiRejoinFollowup::Phase;
+        Phase displayed = Phase::Idle;
+        std::string rejoinedInterface;
 #endif
         Observation::CampusHint hint(loginPath.parent_path());
         long long nextProxyAttempt = 0;
         Settings::Preferences preferences;
         Observation::Campus context;
-        std::string knownNetwork, storedAccount, storedPassword, account, password, lastFailure;
+        std::string knownNetwork, storedAccount, storedPassword, account, password, ordinaryFailure, savedKey;
         bool refreshCampus = true;
         std::time_t lastFailNotify = 0;
         bool startup = true, configBad = false, sawOnline = false, observedOffline = false, pathProblem = false;
-        uint32_t signals = WakeSignal::Take();
+        uint32_t pendingSignals = 0;
         int lastInterval = -1;
         const auto clock = []() -> long long {
             return std::chrono::duration_cast<std::chrono::seconds>(
@@ -262,18 +267,14 @@ namespace
                     seconds, preferences.powerSaving ? 1 : 0, Status::Get().probeCount);
                 std::fflush(stdout); lastInterval = seconds;
             }
-            signals = WakeSignal::Wait(std::chrono::seconds(seconds));
-        };
-        const auto retryText = [&]() -> std::string {
-            if (retry.blocked && retry.failure == Auth::Failure::UnknownAcType)
-                return "当前网络已暂停自动尝试，请从菜单打开手动认证网页";
-            return retry.blocked ? std::string("已暂停自动尝试；处理账号后点“立即认证”重试")
-                : std::to_string(retry.Remaining(clock())) + " 秒后重试（" + Auth::FailureName(retry.failure) + "）";
+            pendingSignals = WakeSignal::Wait(std::chrono::seconds(seconds));
         };
         while (true)
         {
-            signals |= WakeSignal::Take();
-            const FileRevision configRevision(loginPath);
+            // Immediate retries may skip wait(). Consume each wake exactly once.
+            const uint32_t signals = pendingSignals | WakeSignal::Take();
+            pendingSignals = 0;
+            const Settings::FileRevision configRevision(loginPath);
             Auth::Route route;
             route.settingsChanged = [&] { return !configRevision.Matches(loginPath); };
             const Operation::Cancelled cancelled = [&] { return route.Cancelled(); };
@@ -284,7 +285,9 @@ namespace
             {
                 schedule.Reset(); uncertainSchedule.Reset(); refreshCampus = true;
 #ifdef __APPLE__
-                wifiOutage.ResetSamples();
+                if (signals & WakeSignal::Wake) wifiOutage.OnWake(clock());
+                else wifiOutage.ResetSamples();
+                Status::SetCampusVerifiedAt(0);
 #endif
                 hint.ForgetUnsigned();
                 if (signals & WakeSignal::Wake) History::Record("wake", "电脑已唤醒", "立即检查连接，未修改代理或网络设置");
@@ -297,7 +300,7 @@ namespace
             }
             const bool manual = Status::ConsumeManualAuthRequest();
 #ifdef __APPLE__
-            if (manual || (signals & WakeSignal::Settings)) wifiOutage.ResetSamples();
+            if (manual || (signals & WakeSignal::Settings)) wifiOutage.EndWakeWindow();
 #endif
             nlohmann::json data;
             if (!JsonStore::Read(loginPath, data) || !data.is_object() ||
@@ -326,9 +329,17 @@ namespace
                 const bool changed = !storedAccount.empty() && (nextAccount != storedAccount || nextPassword != storedPassword);
                 account = std::move(user); password = std::move(pass);
                 storedAccount = nextAccount; storedPassword = nextPassword; configBad = false;
-                if (changed || manual) { retry.Reset(); uncertainSchedule.Reset(); }
-                if (changed) History::Record("settings-applied", "新账号配置已应用", "当前正常连接不会被强制重登");
+                savedKey = Auth::SavedCredentialKey(storedAccount, storedPassword);
+                if (changed || manual) { ordinaryRetry.Reset(); dormRetry = {}; uncertainSchedule.Reset(); }
+                if (changed)
+                {
+                    Status::CredentialsChanged();
+                    ordinaryFailure.clear();
+                    refreshCampus = true;
+                    History::Record("settings-applied", "新账号配置已应用", "当前正常连接不会被强制重登");
+                }
             }
+            route.savedCredentialKey = savedKey;
             const auto nextPreferences = Settings::ReadPreferences(loginPath);
             if (preferences.powerSaving != nextPreferences.powerSaving || preferences.stableInterval != nextPreferences.stableInterval)
                 schedule.Reset();
@@ -340,15 +351,46 @@ namespace
             const auto& env = route.env;
             if (knownNetwork != env.Key())
             {
+#ifdef __APPLE__
+                wifiOutage.ResetSamples();
+                Status::SetCampusVerifiedAt(0);
+#endif
                 if (!knownNetwork.empty()) History::Record("network", "网络出口或配置已变化", "旧门户识别结果已作废");
-                knownNetwork = env.Key(); retry.NetworkChanged(); schedule.Reset(); uncertainSchedule.Reset(); refreshCampus = true;
+                knownNetwork = env.Key();
+                ordinaryRetry.NetworkChanged();
+                if (!Observation::SamePhysicalNetwork(context.env, env)) dormRetry.policy.NetworkChanged();
+                schedule.Reset(); uncertainSchedule.Reset(); refreshCampus = true;
             }
+#ifdef __APPLE__
+            if (followup.Active() && (!enabled || manual || (signals & WakeSignal::Wake)))
+            {
+                followup.Stop();
+                History::Record("wifi-rejoin-ended", "本轮校园 Wi-Fi 复查已结束", "接下来按当前设置和网络重新检查");
+            }
+#endif
             if (!enabled && !manual)
             {
+#ifdef __APPLE__
+                wifiOutage.EndWakeWindow();
+#endif
                 Status::SetNetwork(context.env.Key() == env.Key() ? Observation::PortalName(context.portal) : "自动认证已关闭", env.localIp);
                 Status::SetRetry("自动认证已关闭；仍可诊断或手动认证");
                 Status::SetState(Status::State::Paused, "自动认证已关闭"); wait(60); continue;
             }
+#ifdef __APPLE__
+            // DHCP and association notifications wake the loop; the short fallback
+            // polls only local state on the saved campus Wi-Fi, never an external URL.
+            if (!manual && !followup.Active() && wifiOutage.InWakeWindow(clock()) &&
+                !Monitor::WifiOutage::HasPhysicalRoute(env) &&
+                WiFiRecovery::CurrentLink(env.interfaceName) == WiFiRecovery::Detail::Link::Original)
+            {
+                wifiOutage.ResetSamples();
+                Status::SetNetwork("SZU_WLAN", "");
+                Status::SetState(Status::State::Waiting, "开盖后正在等待校园网地址和网关");
+                Status::SetRetry("取得地址后立即检查校园网"); refreshCampus = true;
+                wait(1); continue;
+            }
+#endif
             const Monitor::Sources probes{
                 [&] { return Auth::Probe(cancelled, env); },
                 [&] { return Observation::DetectCampus(env, cancelled); },
@@ -356,7 +398,83 @@ namespace
                     return Observation::CheckInternet(&env, 3000, false, &campus, cancelled);
                 }, clock, cancelled
             };
-            const auto cycle = Monitor::Observe(enabled, manual, refreshCampus, context, retry, probes);
+            Monitor::Cycle cycle;
+            bool verifyTeachingOutage = false;
+#ifdef __APPLE__
+            verifyTeachingOutage = wifiOutage.Attempted();
+            if (followup.Active())
+            {
+                const auto classify = [&](const Observation::Environment& nowEnv) {
+                    const bool addressed = nowEnv.interfaceName == rejoinedInterface &&
+                        !nowEnv.linkLocalOnly && !nowEnv.localIp.empty() && !nowEnv.router.empty();
+                    return followup.Observe(clock(), WiFiRecovery::CurrentLink(rejoinedInterface), addressed);
+                };
+                const auto show = [&](Phase phase) {
+                    if (phase == Phase::WaitForAddress || phase == Phase::WaitForLink || phase == Phase::VerifyPaths)
+                    {
+                        const char* detail = phase == Phase::WaitForAddress ?
+                            "已连回校园 Wi-Fi，正在等网络分配地址和网关" : phase == Phase::WaitForLink ?
+                            "正在确认是否已连回原校园 Wi-Fi" : "校园 Wi-Fi 已取得地址，正在检查门户和外网";
+                        if (displayed != phase) History::Record("wifi-rejoin-progress", detail);
+                        Status::SetNetwork(phase == Phase::WaitForLink ? "正在确认 Wi-Fi" : "SZU_WLAN",
+                                           phase == Phase::VerifyPaths ? env.localIp : "");
+                        Status::SetState(Status::State::Waiting, detail);
+                        Status::SetRetry(detail);
+                    }
+                    else if (phase == Phase::LeftNetwork)
+                        History::Record("wifi-rejoin-left", "已离开原校园 Wi-Fi，本轮复查结束", "随后联网结果按当前网络记录");
+                    else if (phase == Phase::TimedOut)
+                        History::Record("wifi-rejoin-timeout", "校园 Wi-Fi 在 45 秒内未能确认恢复", "继续正常监测，不重复断开 Wi-Fi");
+                    displayed = phase;
+                };
+                const auto phase = classify(env);
+                show(phase);
+                if (phase != Phase::VerifyPaths)
+                {
+                    refreshCampus = true;
+                    if (followup.Active()) wait(2);
+                    continue;
+                }
+                Status::SetMonitoring(0, preferences.powerSaving, true);
+                cycle = CheckRejoinedCampus(env, cancelled);
+                const auto after = Observation::ReadEnvironment();
+                const auto finalPhase = classify(after);
+                if (finalPhase != Phase::VerifyPaths || cycle.cancelled || route.Stale())
+                {
+                    if (finalPhase != Phase::VerifyPaths) show(finalPhase);
+                    refreshCampus = true; continue;
+                }
+                if (Monitor::VerifiedRejoin(cycle.campus, cycle.current, cycle.direct))
+                {
+                    followup.Stop();
+                    wifiOutage.CampusOnline();
+                    History::Record("wifi-verified", "原校园 Wi-Fi 已恢复上网", "重新关联后，教学区会话在线，默认出口与物理直连均通过");
+                    cycle.action = Monitor::Action::Healthy;
+                    Status::SetLatency(cycle.current.latencyMs);
+                }
+                else if (cycle.campus.Confirmed() && cycle.campus.session == Observation::Session::Offline)
+                {
+                    followup.Stop(); refreshCampus = true;
+                    History::Record("wifi-rejoin-ended", "校园门户已返回未在线，重新检查认证条件");
+                    continue; // Only the ordinary monitor may authorize a login.
+                }
+                else { refreshCampus = true; wait(2); continue; }
+            }
+            else
+#endif
+            {
+                auto timing = Monitor::ProbeTiming::Serial;
+#ifdef __APPLE__
+                if (!manual && wifiOutage.InWakeWindow(clock()) && Monitor::WifiOutage::HasPhysicalRoute(env))
+                {
+                    if (wifiOutage.Watching(clock()) && Observation::SamePhysicalNetwork(context.env, env))
+                        timing = Monitor::ProbeTiming::Recheck;
+                    else if (refreshCampus) timing = Monitor::ProbeTiming::WakeRefresh;
+                }
+#endif
+                cycle = Monitor::Observe(enabled, manual, refreshCampus || timing == Monitor::ProbeTiming::Recheck,
+                                         context, ordinaryRetry, probes, verifyTeachingOutage, timing);
+            }
             if (cycle.cancelled || env.Key() != Observation::ReadEnvironment().Key())
             {
                 refreshCampus = true;
@@ -368,6 +486,28 @@ namespace
             refreshCampus = false;
             const auto& current = cycle.current;
             const auto& direct = cycle.direct;
+            const bool dorm = context.portal == Observation::Portal::Dormitory;
+            auto& observedRetry = dorm ? dormRetry.policy : ordinaryRetry;
+            if (dorm)
+            {
+                dormRetry.Sync(Auth::ReadDormitoryGuard(savedKey), clock());
+                cycle.action = Monitor::Decide(enabled, manual, context, current, direct, observedRetry, clock());
+            }
+            const auto retryText = [&](bool dormitory) -> std::string {
+                const auto& retry = dormitory ? dormRetry.policy : ordinaryRetry;
+                if (retry.blocked && retry.failure == Auth::Failure::UnknownAcType)
+                    return "当前网络已暂停自动尝试，请从菜单打开手动认证网页";
+                if (retry.blocked && dormitory)
+                {
+                    if (retry.failure == Auth::Failure::Credentials)
+                        return "宿舍自动登录已暂停，请核对校园卡号和统一身份认证密码。";
+                    if (retry.failure == Auth::Failure::AccountRestricted)
+                        return "宿舍自动登录已暂停，请检查账号状态和在线设备数。";
+                    return "宿舍自动登录已暂停，请检查学校认证页。";
+                }
+                return retry.blocked ? std::string("已暂停自动尝试；处理账号后点“立即认证”重试")
+                    : std::to_string(retry.Remaining(clock())) + " 秒后重试（" + Auth::FailureName(retry.failure) + "）";
+            };
             const bool currentOnline = current.state == Observation::Internet::Online;
             Status::SetNetwork(Observation::PortalName(context.portal), env.localIp);
             if (startup)
@@ -381,23 +521,24 @@ namespace
             const auto action = cycle.action;
 #ifdef __APPLE__
             if (wifiOutage.Attempted() && action == Monitor::Action::Healthy &&
-                context.portal == Observation::Portal::Teaching && context.session == Observation::Session::Online)
+                context.portal == Observation::Portal::Teaching)
             {
-                const auto physical = probes.direct(context);
-                if (physical.cancelled || route.Stale()) { refreshCampus = true; continue; }
-                if (physical.state == Observation::Internet::Online)
+                if (route.Stale()) { refreshCampus = true; continue; }
+                if (Monitor::VerifiedRejoin(context, current, direct))
                 {
-                    History::Record("wifi-verified", "教学区外网复查通过", "默认出口与物理直连均已返回 HTTP 204");
+                    History::Record("wifi-online", "当前教学区外网复查通过", "这是当前连接的结果，本轮自动重连的复查已结束");
                     wifiOutage.CampusOnline();
                 }
                 else
                 {
-                    Status::SetState(Status::State::Attention, "默认出口可用，校园 Wi-Fi 直连仍未通过");
-                    Status::SetRetry("尚未确认校园 Wi-Fi 已恢复，稍后复查");
+                    Status::SetState(Status::State::Attention, "外网已可用，教学区门户尚未确认会话在线");
+                    Status::SetRetry("稍后复查校园会话，无需重复提交密码");
                     refreshCampus = true; wait(10); continue;
                 }
             }
-            const bool rejoinDue = !manual && wifiOutage.Observe(cycle, clock());
+            const auto sampledAt = clock();
+            const bool rejoinDue = !manual && wifiOutage.Observe(cycle, sampledAt);
+            const bool quick = rejoinDue && wifiOutage.InWakeWindow(sampledAt);
 #endif
             const bool connected = manual ? currentOnline : action == Monitor::Action::Healthy;
             if (!connected)
@@ -405,7 +546,7 @@ namespace
                 schedule.Reset();
                 if (sawOnline && !observedOffline)
                     History::Record("offline", "检测到连接中断", currentOnline
-                        ? "宿舍门户显示未认证，物理直连检查未通过" : "默认出口外网检查未通过");
+                        ? "校园 Wi-Fi 的会话或物理直连尚未通过复查" : "默认出口外网检查未通过");
                 observedOffline = true;
             }
             else
@@ -417,7 +558,7 @@ namespace
             const bool allowPause = env.tunnelDefault && (manual || clock() >= nextProxyAttempt);
             bool investigate = false;
 #ifdef __APPLE__
-            investigate = allowPause && (manual || retry.CanAttempt(clock())) &&
+            investigate = allowPause && (manual || observedRetry.CanAttempt(clock())) &&
                 ProxyAuth::Investigate(action, manual, hint.Matches(env), context.session, current.state) &&
                 ProxyTunnel::Connected().has_value();
 #endif
@@ -426,13 +567,19 @@ namespace
 #ifdef __APPLE__
                 if (NativeEvents::ReportOnlineSession(context, current, direct, [&] { return route.Stale(); }))
                     History::Record("captive-online", "已向 macOS 确认校园网已有在线会话", "物理直连 HTTP 204 复查通过");
+                if (route.Stale()) { refreshCampus = true; continue; }
 #endif
                 uncertainSchedule.Reset();
-                if (!retry.blocked) retry.Reset();
-                const bool needsAttention = retry.blocked && retry.failure != Auth::Failure::UnknownAcType;
-                Status::SetRetry(needsAttention ? retryText() : "外网已可用，无需重复认证");
-                Status::SetState(Status::State::Online, needsAttention ? lastFailure :
+                if (!observedRetry.blocked) observedRetry.Reset();
+                const bool needsAttention = observedRetry.blocked && observedRetry.failure != Auth::Failure::UnknownAcType;
+                Status::SetRetry(needsAttention ? retryText(dorm) : "外网已可用，无需重复认证", needsAttention);
+                Status::SetState(Status::State::Online, needsAttention ?
+                    (dorm ? "目前可上网。上次宿舍认证失败，保存的凭据尚未验证通过" : ordinaryFailure) :
                     (context.Confirmed() ? "" : "当前网络可用；校园网自动认证待命"));
+#ifdef __APPLE__
+                if (verifyTeachingOutage && Monitor::VerifiedRejoin(context, current, direct))
+                    Status::SetCampusVerifiedAt(static_cast<long long>(std::time(nullptr)));
+#endif
                 wait(schedule.Healthy(preferences.powerSaving, preferences.stableInterval)); continue;
             }
             if (action == Monitor::Action::Waiting && !investigate)
@@ -452,9 +599,10 @@ namespace
             }
             if (action == Monitor::Action::NeedUser || action == Monitor::Action::Cooling)
             {
-                Status::SetRetry(retryText());
-                Status::SetState(retry.blocked ? Status::State::Attention : Status::State::Offline, lastFailure);
-                wait(static_cast<int>(retry.blocked ? 30 : std::max(1LL, std::min(30LL, retry.Remaining(clock()))))); continue;
+                Status::SetRetry(retryText(dorm), observedRetry.blocked);
+                Status::SetState(observedRetry.blocked ? Status::State::Attention : Status::State::Offline,
+                                 dorm ? dormRetry.detail : ordinaryFailure);
+                wait(static_cast<int>(observedRetry.blocked ? 30 : std::max(1LL, std::min(30LL, observedRetry.Remaining(clock()))))); continue;
             }
 #ifdef __APPLE__
             if (rejoinDue)
@@ -464,10 +612,11 @@ namespace
                 Runtime::SingleInstanceGuard lock(loginPath.parent_path() / "authentication.lock");
                 if (lock.IsPrimary() && !route.Stale())
                 {
-                    const auto fresh = Monitor::Observe(true, false, true, context, retry, probes);
-                    if (route.Stale() || !Monitor::WifiOutage::Matches(fresh))
+                    const auto fresh = Monitor::Observe(true, false, true, context, observedRetry, probes, false,
+                        quick ? Monitor::ProbeTiming::Recheck : Monitor::ProbeTiming::Serial);
+                    if (route.Stale() || !wifiOutage.Confirm(fresh, context.env, quick, clock()))
                     {
-                        wifiOutage.ResetSamples(); refreshCampus = true; continue;
+                        wifiOutage.EndWakeWindow(); refreshCampus = true; continue;
                     }
                     if (!WiFiRecovery::Ready(fresh.campus))
                     {
@@ -475,7 +624,7 @@ namespace
                         History::Record("wifi-rejoin-skipped", "未能确认原校园 Wi-Fi，已保留当前连接",
                             "仅对已识别的教学区无线网络尝试重新关联");
                     }
-                    else if (!route.Stale())
+                    else if (!route.Stale() && (!quick || wifiOutage.InWakeWindow(clock())))
                     {
                         bool cooling = false;
                         if (!ReserveWifiRecovery(loginPath.parent_path(), cooling))
@@ -487,10 +636,11 @@ namespace
                         else
                         {
                             wifiOutage.Tried(clock());
-                            Status::SetState(Status::State::Attention, "教学门户在线，但两条外网路径持续不通");
-                            Status::SetRetry("正在尝试重新关联原校园 Wi-Fi");
+                            Status::SetState(Status::State::Waiting, "正在连回原校园 Wi-Fi");
+                            Status::SetRetry("正在连回原校园 Wi-Fi，随后会自动检查外网");
                             History::Record("wifi-rejoin-start", "教学区外网持续不通，尝试重新关联原 Wi-Fi",
-                                "已在认证锁内重新验证门户、默认出口与物理直连，未提交密码");
+                                quick ? "开盖后连续检查未通过，已在锁内再查门户和两条外网路径，未提交密码" :
+                                        "已在认证锁内重新验证门户、默认出口与物理直连，未提交密码");
                             const auto result = WiFiRecovery::Reassociate(fresh.campus, [&] { return route.Stale(); });
                             const char* detail = result == WiFiRecovery::Result::Requested
                                 ? "系统已受理，等待重新检查门户与外网"
@@ -500,6 +650,13 @@ namespace
                             History::Record("wifi-rejoin-result", "校园 Wi-Fi 重新关联检查结束", detail);
                             Status::SetRetry(detail);
                             refreshCampus = true; uncertainSchedule.Reset();
+                            if (result == WiFiRecovery::Result::Requested)
+                            {
+                                rejoinedInterface = fresh.campus.env.interfaceName;
+                                displayed = Phase::Idle;
+                                followup.Start(clock());
+                                continue; // Release the lock and inspect the fresh Wi-Fi/DHCP state immediately.
+                            }
                             wait(2); continue;
                         }
                     }
@@ -510,7 +667,8 @@ namespace
             {
                 int delay = uncertainSchedule.Next();
 #ifdef __APPLE__
-                if (wifiOutage.Watching(clock())) delay = std::min(delay, 8);
+                if (wifiOutage.Watching(clock()))
+                    delay = std::min(delay, wifiOutage.InWakeWindow(clock()) ? 1 : 8);
 #endif
                 const auto reason = direct.dnsFailures > 0 ? "物理网络 DNS 或外网探测未通过" :
                     (context.session == Observation::Session::Online ? "门户显示在线，外网探测未通过" : "外网检测失败，认证状态仍不明确");
@@ -521,6 +679,11 @@ namespace
             }
             const auto verified = Auth::RunVerifiedAuth(account, password, context, manual, route, hint, allowPause, investigate);
             const auto& result = verified.auth;
+            // An unidentified portal can become a dorm login on the physical
+            // path. Its result must never block the next teaching login.
+            const bool usedDorm = verified.portal == Observation::Portal::Dormitory;
+            auto& retry = usedDorm ? dormRetry.policy : ordinaryRetry;
+            auto& lastFailure = usedDorm ? dormRetry.detail : ordinaryFailure;
             if (verified.pauseAttempted)
             {
                 nextProxyAttempt = clock() + 300;
@@ -547,6 +710,14 @@ namespace
                 Status::SetState(Status::State::Waiting, "网络或配置已变化，正在重新检查");
                 Status::SetRetry("上一操作已结束");
                 continue;
+            }
+            if (verified.dormitoryDeferred)
+            {
+                // A CLI attempt finished between observation and acquiring the lock.
+                refreshCampus = true;
+                Status::SetState(Status::State::Waiting, "已取得最近一次宿舍认证结果，正在复查连接");
+                Status::SetRetry("本轮未重复提交账号密码");
+                wait(1); continue;
             }
             if (result.failure == Auth::Failure::Busy)
             {
@@ -581,7 +752,8 @@ namespace
             if (verified.sessionUncertain)
             {
                 refreshCampus = true;
-                Status::SetState(Status::State::Attention, "门户或会话状态待确认，正在等待复查");
+                Status::SetState(Status::State::Attention, usedDorm && !result.message.empty() ?
+                    result.message : "门户或会话状态待确认，正在等待复查");
                 Status::SetRetry("30 秒后重新识别门户");
                 wait(30); continue;
             }
@@ -634,18 +806,18 @@ namespace
                 std::smatch match;
                 const std::regex pattern("[Ee][0-9]{4}");
                 const std::string code = std::regex_search(result.message, match, pattern) ? "；错误码 " + match.str() : "";
-                History::Record("auth-failed", "认证未完成", std::string(Auth::FailureName(result.failure)) + code + "；" + retryText());
+                History::Record("auth-failed", "认证未完成", std::string(Auth::FailureName(result.failure)) + code + "；" + retryText(usedDorm));
             }
-            Status::SetRetry(retryText());
+            Status::SetRetry(retryText(usedDorm), retry.blocked);
             Status::SetState(retry.blocked ? Status::State::Attention : Status::State::Offline, lastFailure);
-            WriteAuthLog("重试策略", false, "", std::string(Auth::FailureName(retry.failure)) + "；" + retryText());
+            WriteAuthLog("重试策略", false, "", std::string(Auth::FailureName(retry.failure)) + "；" + retryText(usedDorm));
 #ifdef __APPLE__
             const auto now = std::time(nullptr);
             if (now - lastFailNotify >= 300)
             {
                 lastFailNotify = now;
                 Notify::Post(retry.blocked ? "校园网认证需要处理" : "校园网认证暂未完成",
-                    retry.blocked ? retryText() : "正在等待重试，可运行一键诊断", retry.blocked);
+                    retry.blocked ? retryText(usedDorm) : "正在等待重试，可运行一键诊断", retry.blocked);
             }
 #endif
             wait(1);

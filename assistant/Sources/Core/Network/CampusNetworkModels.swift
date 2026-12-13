@@ -41,13 +41,22 @@ public struct CampusNetworkSnapshot: Sendable, Equatable {
     public var authInProgress: Bool = false
     public var autoAuth: Bool = true
     public var retryText: String = ""
+    public var retryBlocked = false
     public var monitorInterval: Int = 0
+    public var probeCount: Int?
     public var nextCheckAt: Date?
+    public var campusVerifiedAt: Date?
     public var updatedAt: Date?
     public var pid: Int32?
     public var version: String = ""
 
     public init() {}
+
+    // Exact names emitted by Observation::PortalName. Unknown networks and
+    // phone hotspots can also reach the Internet.
+    var isRecognizedCampus: Bool {
+        networkLabel == "深大教学区 SRun" || networkLabel == "深大宿舍区 ePortal"
+    }
 
     /// 解析引擎写出的 JSON。字段缺失时保持默认值，不抛错。
     public init(json: [String: Any]) {
@@ -66,7 +75,9 @@ public struct CampusNetworkSnapshot: Sendable, Equatable {
         authInProgress = json["auth_in_progress"] as? Bool ?? false
         autoAuth = json["auto_auth"] as? Bool ?? true
         retryText = json["retry_text"] as? String ?? ""
+        retryBlocked = json["retry_blocked"] as? Bool ?? false
         monitorInterval = json["monitor_interval"] as? Int ?? 0
+        probeCount = json["probe_count"] as? Int
         version = json["version"] as? String ?? ""
         if let pid = json["pid"] as? Int, let validPID = Int32(exactly: pid), validPID > 1 { self.pid = validPID }
         if let seconds = json["next_check_at"] as? Double, seconds > 0 {
@@ -74,6 +85,9 @@ public struct CampusNetworkSnapshot: Sendable, Equatable {
         }
         if let seconds = json["updated_at"] as? Double, seconds > 0 {
             updatedAt = Date(timeIntervalSince1970: seconds)
+        }
+        if let seconds = json["campus_verified_at"] as? Double, seconds.isFinite, seconds > 0 {
+            campusVerifiedAt = Date(timeIntervalSince1970: seconds)
         }
     }
 
@@ -100,6 +114,11 @@ public struct CampusNetworkSnapshot: Sendable, Equatable {
     /// 面板上的一句话摘要。
     public var summary: String { summary(at: Date()) }
 
+    var automaticLoginWarning: String? {
+        guard autoAuth, retryBlocked, !retryText.isEmpty else { return nil }
+        return retryText
+    }
+
     func summary(at now: Date) -> String {
         switch state {
         case .online:
@@ -123,5 +142,48 @@ public struct CampusNetworkSnapshot: Sendable, Equatable {
         case .unknown:
             return "正在启动认证内核…"
         }
+    }
+}
+
+/// Only the local engine compares the complete card. A display hint, student
+/// ID or payment password must never serve as a substitute.
+enum CampusPasswordComparison: String, Equatable {
+    case unavailable, matches, differs, updated
+    case differentCard = "different_card"
+
+    static func input(for identity: StoredCampusCredentials) -> String? {
+        let card = identity.campusCardNumber, password = identity.password
+        guard (1...128).contains(card.utf8.count), card.utf8.allSatisfy({ (48...57).contains($0) }),
+              (1...512).contains(password.utf8.count), password.utf8.allSatisfy({ $0 >= 32 && $0 != 127 })
+        else { return nil }
+        return card + "\n" + password + "\n"
+    }
+
+    static func parse(status: Int32, output: String, applying: Bool) -> Self {
+        struct Response: Decodable {
+            struct Payload: Decodable { let comparison: String }
+            let ok: Bool
+            let data: Payload
+        }
+        guard status == 0, let result = try? JSONDecoder().decode(Response.self, from: Data(output.utf8)),
+              result.ok, let value = Self(rawValue: result.data.comparison),
+              (value != .updated || applying), (value != .differs || !applying)
+        else { return .unavailable }
+        return value
+    }
+}
+
+struct CampusManualCheck: Equatable {
+    let completedAt: Date
+    let message: String
+    let awaitingConnectivity: Bool
+
+    func isSuperseded(by status: CampusNetworkSnapshot, at now: Date) -> Bool {
+        guard awaitingConnectivity, status.state == .online, status.isRecognizedCampus,
+              let published = status.updatedAt, published <= now, !status.isStale(at: now),
+              let verified = status.campusVerifiedAt else { return false }
+        // A heartbeat, a recognized portal and a healthy proxy can all coexist with
+        // a broken physical link. Only the engine can attest campus connectivity.
+        return verified > completedAt && verified <= published
     }
 }

@@ -175,6 +175,19 @@ namespace Cli
             if (head == "config" && args.size() >= 2)
             {
                 parsed.json = false;
+                // Private host operations. Both fields must arrive on stdin.
+                if (args[1] == "compare-campus" || args[1] == "sync-campus")
+                {
+                    parsed.json = true;
+                    if (args.size() != 3 || args[2] != "--json")
+                    {
+                        parsed.action = Action::UsageError;
+                        return parsed;
+                    }
+                    parsed.action = Action::Command;
+                    parsed.command = "config " + args[1];
+                    return parsed;
+                }
                 if (args[1] == "show")
                 {
                     if (!ConsumeTrailingJson(args, 2, parsed))

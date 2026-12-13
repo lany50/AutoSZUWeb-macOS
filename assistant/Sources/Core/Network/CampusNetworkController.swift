@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 import Observation
@@ -67,10 +68,20 @@ public final class CampusNetworkController {
     public private(set) var snapshot = CampusNetworkSnapshot()
     public private(set) var isEngineRunning = false
     public private(set) var engineVersion = ""
+    public var displayEngineVersion: String {
+        let bundled = Bundle.main.object(forInfoDictionaryKey: "SZUEngineVersion") as? String
+        return CampusSupportReport.safeVersion(engineVersion.isEmpty ? bundled : engineVersion)
+    }
+    private(set) var wakeHistory: CampusWakeHistory
+    @ObservationIgnored private var wakeMeasurement: CampusWakeMeasurement?
+    @ObservationIgnored private var beforeSleep: CampusNetworkSnapshot?
+    @ObservationIgnored private var powerObservers: [NSObjectProtocol] = []
+    private var reportDiagnostic: String?
     public private(set) var accountHint = ""
     public private(set) var credentialsSaved = false
+    private(set) var configRevision: UInt64 = 0
     public private(set) var lastError: String?
-    public private(set) var authMessage: String?
+    private(set) var lastManualCheck: CampusManualCheck?
     public private(set) var isAuthenticating = false
     public private(set) var isDiagnosing = false
     public private(set) var diagnosticLines: [String] = []
@@ -103,13 +114,30 @@ public final class CampusNetworkController {
         case .unconfigured: return "尚未配置校园网"
         case .offerExisting: return "已有校园网配置"
         case .conflict: return "其他校园网服务在用"
-        case .managed: return isEngineRunning ? snapshot.state.displayName : "内核未运行"
+        case .managed:
+            guard isEngineRunning else { return "内核未运行" }
+            // A reachable campus portal can coexist with an unauthenticated session.
+            // The state key "online" describes internet access.
+            if snapshot.state == .online { return "外网可用" }
+            return snapshot.state.displayName
         }
     }
 
 
     private let isFixture: Bool
-    private init(isFixture: Bool = false) { self.isFixture = isFixture }
+    private init(isFixture: Bool = false) {
+        self.isFixture = isFixture
+        wakeHistory = CampusWakeHistory(defaults: isFixture || AppRuntime.isIsolated ? nil : .standard)
+    }
+
+    func clearWakeHistory() {
+        wakeHistory.clear()
+    }
+
+    func supportReport() -> String {
+        CampusSupportReport.preview(engineVersion: displayEngineVersion, snapshot: snapshot.displaySnapshot(at: Date()),
+                                    history: wakeHistory, diagnostic: reportDiagnostic)
+    }
 
     /// Isolated status for the Debug workspace and tests; it never spawns or reads a helper.
     static func isolated() -> CampusNetworkController {
@@ -121,6 +149,16 @@ public final class CampusNetworkController {
         model.ownership = .managed
         model.isEngineRunning = true
         model.credentialsSaved = false
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["SZU_PANEL_PREVIEW_DETAIL"] == "1" {
+            model.credentialsSaved = true
+            model.accountHint = "已配置 · 尾号 3456（示例）"
+            model.snapshot.lastAuthTime = "21:39"
+            model.snapshot.lastAuthMethod = "ePortal(宿舍区)"
+            model.snapshot.retryBlocked = true
+            model.snapshot.retryText = "宿舍自动登录已暂停，请核对校园卡号和统一身份认证密码。"
+        }
+        #endif
         return model
     }
 
@@ -168,6 +206,23 @@ public final class CampusNetworkController {
     public func start() {
         guard !isFixture, !AppRuntime.isIsolated, !activationAllowed else { return }
         activationAllowed = true
+        let center = NSWorkspace.shared.notificationCenter
+        powerObservers = [
+            center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.beforeSleep = self?.snapshot
+                    self?.wakeMeasurement = nil
+                }
+            },
+            center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    defer { self.beforeSleep = nil }
+                    guard self.ownership == .managed, self.isEngineRunning else { return }
+                    self.wakeMeasurement = CampusWakeMeasurement(at: Date(), previous: self.beforeSleep ?? self.snapshot)
+                }
+            }
+        ]
         Task { await inspectStartup() }
     }
 
@@ -233,6 +288,10 @@ public final class CampusNetworkController {
     /// App 退出时调用：回收由本控制器拉起的认证内核。
     public func shutdown() {
         activationAllowed = false
+        for observer in powerObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+        powerObservers.removeAll()
+        wakeMeasurement = nil
+        beforeSleep = nil
         wantsEngine = false
         pollTask?.cancel()
         pollTask = nil
@@ -317,6 +376,7 @@ public final class CampusNetworkController {
     private func refreshFromDisk() {
         guard !isFixture, !AppRuntime.isIsolated else { return }
         guard let resident, resident.isRunning else {
+            wakeMeasurement = nil
             if isEngineRunning { isEngineRunning = false }
             if snapshot != CampusNetworkSnapshot() { snapshot = CampusNetworkSnapshot() }
             if !engineVersion.isEmpty { engineVersion = "" }
@@ -324,7 +384,12 @@ public final class CampusNetworkController {
         }
         if !isEngineRunning { isEngineRunning = true }
         let next = heartbeatReader.poll(statusFile, residentPID: resident.processIdentifier, previous: snapshot, now: Date())
+        if let result = wakeMeasurement?.observe(next, now: Date()), result != .pending {
+            if case let .finished(sample) = result { wakeHistory.append(sample) }
+            wakeMeasurement = nil
+        }
         if next != snapshot { snapshot = next }
+        if lastManualCheck?.isSuperseded(by: next, at: Date()) == true { lastManualCheck = nil }
         if next.version != engineVersion { engineVersion = next.version }
     }
 
@@ -343,6 +408,7 @@ public final class CampusNetworkController {
         didLoadConfig = true
         accountHint = data["account_hint"] as? String ?? ""
         credentialsSaved = data["credentials_saved"] as? Bool ?? false
+        configRevision &+= 1
         if let autoAuth = data["auto_auth"] as? Bool {
             snapshot.autoAuth = autoAuth
         }
@@ -351,20 +417,35 @@ public final class CampusNetworkController {
     // MARK: - 认证 / 诊断 / 设置
 
     public func authenticateNow() async {
-        guard ownership == .managed, isEngineRunning, credentialsSaved, !isAuthenticating else { return }
+        guard ownership == .managed, isEngineRunning, credentialsSaved, !isAuthenticating, !isSavingCredentials else { return }
         isAuthenticating = true
-        authMessage = nil
+        lastManualCheck = nil
         defer { isAuthenticating = false }
 
         let result = await runEngine(["--cli", "auth", "--saved", "--json"], timeout: 120)
-        authMessage = Self.manualAuthMessage(status: result.status, output: result.output)
+        lastManualCheck = Self.manualCheck(status: result.status, output: result.output, completedAt: Date())
         refreshFromDisk()
         loadEvents()
     }
 
     /// CLI 退出 0 只代表门户接受了请求或已有会话。是否能上网由本轮外网复查确定。
-    static func manualAuthMessage(status: Int32, output: String) -> String {
+    static func manualCheck(status: Int32, output: String, completedAt: Date) -> CampusManualCheck {
         let payload = jsonObject(from: output)
+        let error = payload?["error"] as? [String: Any]
+        let data = payload?["data"] as? [String: Any]
+        let pending = (status == 1 && payload?["ok"] as? Bool == false &&
+                       error?["code"] as? String == "connectivity_unverified") ||
+                      (status == 0 && payload?["ok"] as? Bool == true && error == nil &&
+                       data?["authenticated"] as? Bool == true && data?["internet_verified"] as? Bool == false)
+        return CampusManualCheck(completedAt: completedAt,
+            message: manualAuthMessage(status: status, output: output, payload: payload), awaitingConnectivity: pending)
+    }
+
+    static func manualAuthMessage(status: Int32, output: String) -> String {
+        manualAuthMessage(status: status, output: output, payload: jsonObject(from: output))
+    }
+
+    private static func manualAuthMessage(status: Int32, output: String, payload: [String: Any]?) -> String {
         if let error = payload?["error"] as? [String: Any],
            let message = error["message"] as? String, !message.isEmpty {
             return message
@@ -386,7 +467,10 @@ public final class CampusNetworkController {
         if data["dormitory_verification_pending"] as? Bool == true {
             return "宿舍网连接尚未确认恢复，可运行一键诊断。"
         }
-        if data["internet_verified"] as? Bool == true { return "外网复查通过，当前可以上网。" }
+        if data["internet_verified"] as? Bool == true {
+            if data["already_online"] as? Bool == true { return "已有连接可用，本次检查未验证保存的密码。" }
+            return "外网复查通过，当前可以上网。"
+        }
         let portal = data["already_online"] as? Bool == true ? "门户显示已在线" : "门户已接受认证"
         return portal + "，尚未确认外网连通。可运行一键诊断。"
     }
@@ -399,20 +483,50 @@ public final class CampusNetworkController {
         let result = await runEngine(["--diagnose", "--json"], timeout: 45)
         guard let payload = Self.jsonObject(from: result.output),
               let data = payload["data"] as? [String: Any] else {
+            reportDiagnostic = "诊断未返回可解析结果"
             diagnosticLines = ["诊断未返回可解析结果（退出码 \(result.status)）"]
             return
         }
         diagnosticLines = Self.formatDiagnose(data)
+        reportDiagnostic = CampusSupportReport.diagnosticSummary(data)
     }
 
     public func clearDiagnostics() {
         diagnosticLines = []
+        reportDiagnostic = nil
+    }
+
+    /// Opens no network connection. The helper checks the full card again
+    /// before a confirmed update. It never returns a password or digest.
+    func compareCampusPassword(with auth: AuthenticationManager,
+                               apply: Bool = false) async -> CampusPasswordComparison {
+        guard !isFixture, !AppRuntime.isIsolated, activationAllowed, ownership == .managed,
+              isEngineRunning, credentialsSaved, !isSavingCredentials, !apply || !inspecting,
+              !apply || (!isAuthenticating && !snapshot.authInProgress),
+              auth.hasSavedCredentials, let identity = auth.readCredentials(),
+              let input = CampusPasswordComparison.input(for: identity) else { return .unavailable }
+        let revision = auth.credentialRevision
+        ensureEngineInstalled()
+        guard lastError == nil else { return .unavailable }
+        if apply { isSavingCredentials = true }
+        defer { if apply { isSavingCredentials = false } }
+        let result = await runEngine(["--cli", "config", apply ? "sync-campus" : "compare-campus", "--json"],
+                                     stdinText: input, timeout: 15)
+        let comparison = CampusPasswordComparison.parse(status: result.status, output: result.output, applying: apply)
+        if comparison == .updated { lastManualCheck = nil }
+        guard revision == auth.credentialRevision, auth.hasSavedCredentials, ownership == .managed,
+              activationAllowed else { return .unavailable }
+        return comparison
     }
 
     public func saveCredentials(account: String, password: String) async -> String? {
         let trimmedAccount = account.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedAccount.isEmpty else { return "请填写校园网账号" }
         guard !password.isEmpty else { return "请填写校园网密码" }
+        guard password.utf8.count <= 512, password.utf8.allSatisfy({ $0 >= 32 && $0 != 127 }) else {
+            return "密码过长或含有换行等控制字符，请重新输入"
+        }
+        guard !isAuthenticating, !snapshot.authInProgress else { return "正在认证，请稍后再保存" }
         guard activationAllowed, !isSavingCredentials, !inspecting else { return "请稍候再试" }
 
         isSavingCredentials = true
@@ -430,6 +544,7 @@ public final class CampusNetworkController {
             return Self.extractMessage(from: result.output) ?? "保存失败（退出码 \(result.status)）"
         }
         UserDefaults.standard.set(true, forKey: optInKey)
+        lastManualCheck = nil
         await inspectStartup(acceptExisting: true)
         return nil
     }

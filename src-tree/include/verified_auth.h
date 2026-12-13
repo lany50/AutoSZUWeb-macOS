@@ -6,15 +6,29 @@
 
 namespace Auth
 {
+    // Only saved credentials participate. The key binds the receipt to the
+    // encrypted pair, independently of changes to ordinary preferences.
+    std::string SavedCredentialKey(const std::string& encryptedAccount, const std::string& encryptedPassword);
+    struct DormitoryGuard
+    {
+        Failure failure = Failure::None;
+        int retryAfter = 0;
+        bool accepted = false;
+        std::string revision;
+    };
+    DormitoryGuard ReadDormitoryGuard(const std::string& key);
+
     struct Verified
     {
         Auth::Result auth;
+        Observation::Portal portal = Observation::Portal::None;
         Observation::InternetResult current;
         Observation::InternetResult direct;
         bool pauseAttempted = false;
         bool restoreFailed = false;
         bool sessionUncertain = false;
         bool dormitoryVerificationPending = false;
+        bool dormitoryDeferred = false; // A newer saved-credential result prevented submission.
         bool Recovered() const
         {
             return current.state == Observation::Internet::Online && !dormitoryVerificationPending;
@@ -36,6 +50,7 @@ namespace Auth
         uint64_t generation = WakeSignal::Generation();
         Observation::Environment env = Observation::ReadEnvironment();
         Operation::Cancelled settingsChanged;
+        std::string savedCredentialKey;
 
         bool Interrupted() const;
         bool Cancelled() const;

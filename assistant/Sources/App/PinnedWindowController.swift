@@ -11,6 +11,7 @@ final class PinnedWindowController: NSObject, NSWindowDelegate, NSToolbarDelegat
 
     @discardableResult
     func present(session: AssistantSession, show: Bool = true) -> NSWindow {
+        session.workspaceVisible = true
         if let window {
             window.title = session.tab.rawValue
             if show { activate(window) }
@@ -85,7 +86,13 @@ final class PinnedWindowController: NSObject, NSWindowDelegate, NSToolbarDelegat
     }
 
     func windowWillClose(_ notification: Notification) {
-        // Retain the same view hierarchy, including its current filters and selection.
+        session?.workspaceVisible = false
+    }
+    func windowDidMiniaturize(_ notification: Notification) {
+        session?.workspaceVisible = false
+    }
+    func windowDidDeminiaturize(_ notification: Notification) {
+        session?.workspaceVisible = true
     }
 
     private static let sidebarID = NSToolbarItem.Identifier("SZU.sidebar")

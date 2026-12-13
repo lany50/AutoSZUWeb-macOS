@@ -167,40 +167,46 @@ public final class LiveLibraryProvider: LibraryProviderProtocol, Sendable {
         let useProxy = await useOffCampusProxyResolver()
         let baseURL = useProxy ? Self.ezproxyBaseURL : Self.campusBaseURL
 
-        let calendar = Calendar(identifier: .gregorian)
-        let today = calendar.startOfDay(for: Date())
+        let calendar = CommunityScheduleClock.calendar
+        let today = calendar.startOfDay(for: now())
         let beginDate = calendar.date(byAdding: .day, value: -3, to: today) ?? today
         let endDate = calendar.date(byAdding: .day, value: 14, to: today) ?? today
 
         guard var components = URLComponents(string: "\(baseURL)/ic-web/reserve/resvInfo") else {
             throw ProviderError.parseError("预约记录地址无效")
         }
-        components.queryItems = [
+        let filters = [
             URLQueryItem(name: "beginDate", value: SZUDateFormatting.ymdString(from: beginDate)),
             URLQueryItem(name: "endDate", value: SZUDateFormatting.ymdString(from: endDate)),
-            URLQueryItem(name: "page", value: "1"),
-            URLQueryItem(name: "pageNum", value: "20"),
             URLQueryItem(name: "orderKey", value: "gmt_create"),
             URLQueryItem(name: "orderModel", value: "desc"),
         ]
-        guard let url = components.url else {
-            throw ProviderError.parseError("预约记录 URL 无效")
-        }
-
         let expectedAccount = await accNoReader()
-        let envelope: ICApiEnvelope<[ICMyReservationDTO]> = try await performRequest(
-            url: url,
-            method: "GET",
-            body: nil,
-            useProxy: useProxy
-        )
-        try validateEnvelopeCode(envelope.code, message: envelope.message)
-
-        let officialProfileURL = URL(string: "\(baseURL)/#/ic/userinfo") ?? LibraryCabin.officialEntryURL
-        guard let rows = envelope.data else {
-            throw ProviderError.parseError("图书馆未返回预约列表，已保留上次记录")
+        var pages = ReservationHistoryPages(pageSize: 20)
+        var rows: [(String, ICMyReservationDTO)] = []
+        while true {
+            try Task.checkCancellation()
+            components.queryItems = filters + [
+                URLQueryItem(name: "page", value: String(pages.number)),
+                URLQueryItem(name: "pageNum", value: String(pages.pageSize)),
+            ]
+            guard let url = components.url else { throw ProviderError.parseError("预约记录 URL 无效") }
+            let envelope: ICApiEnvelope<[ICMyReservationDTO]> = try await performRequest(
+                url: url, method: "GET", body: nil, useProxy: useProxy)
+            try validateEnvelopeCode(envelope.code, message: envelope.message)
+            guard let page = envelope.data else {
+                throw ProviderError.parseError("图书馆未返回预约列表，已保留上次记录")
+            }
+            let ids = page.map { row -> String in
+                if let id = row.uuid?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty { return id }
+                return row.resvId.map { "lib-\($0)" } ?? ""
+            }
+            let complete = try pages.isComplete(ids: ids, total: envelope.count)
+            rows.append(contentsOf: zip(ids, page))
+            if complete { break }
         }
-        return rows.enumerated().map { idx, dto in
+        let officialProfileURL = URL(string: "\(baseURL)/#/ic/userinfo") ?? LibraryCabin.officialEntryURL
+        return rows.map { id, dto in
             let dev = dto.resvDevInfoList?.first
             let title = dev?.devName ?? dev?.roomName ?? "图书馆空间"
             let location = [dev?.labName, dev?.roomName].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
@@ -215,17 +221,20 @@ public final class LiveLibraryProvider: LibraryProviderProtocol, Sendable {
                 timeRange = "--:--"
             }
 
+            let mismatch = (expectedAccount ?? 0) > 0 && (dto.appAccNo?.number ?? 0) > 0 && dto.appAccNo?.number != expectedAccount
+            let status: ReservationRecordStatus = mismatch ? .unverified : Self.mapReservationStatus(dto.resvStatus ?? 0)
             return MyReservationItem(
-                id: dto.uuid ?? "lib-\(dto.resvId ?? idx)",
+                id: id,
                 system: .library,
                 title: title,
                 location: location.isEmpty ? "深圳大学图书馆" : location,
                 dateText: dateText,
                 timeRange: timeRange,
-                status: Self.mapReservationStatus(dto.resvStatus ?? 0),
+                status: status,
                 priceText: nil,
+                ownerMismatch: mismatch,
                 bookingResourceID: (expectedAccount ?? 0) > 0 && dto.appAccNo?.number == expectedAccount &&
-                    (dto.uuid?.isEmpty == false || dto.resvId != nil) && ((dto.resvStatus ?? 0) & 128) == 0
+                    (status == .upcoming || status == .active)
                     ? dev?.devId.map(String.init) : nil,
                 officialURL: officialProfileURL,
                 isMockData: false
@@ -400,10 +409,11 @@ public final class LiveLibraryProvider: LibraryProviderProtocol, Sendable {
     }
 
     private static func mapReservationStatus(_ statusMask: Int) -> ReservationRecordStatus {
+        guard statusMask > 0 else { return .unverified }
+        if (statusMask & 128) > 0 { return .completed }
         if (statusMask & 4) > 0 { return .active }
         if (statusMask & 2) > 0 || (statusMask & 256) > 0 || (statusMask & 1024) > 0 { return .upcoming }
-        if (statusMask & 128) > 0 { return .completed }
-        return .cancelled
+        return .unverified
     }
 
     private static func hhmm(from date: Date) -> String {

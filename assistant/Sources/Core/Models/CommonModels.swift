@@ -125,6 +125,7 @@ public enum SZUDateFormatting {
         let formatter = DateFormatter()
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.locale = Locale(identifier: "zh_CN")
+        formatter.timeZone = CommunityScheduleClock.calendar.timeZone
         formatter.dateFormat = "yyyy-MM-dd"
         return formatter.string(from: date)
     }
@@ -133,11 +134,13 @@ public enum SZUDateFormatting {
         let formatter = DateFormatter()
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.locale = Locale(identifier: "zh_CN")
+        formatter.timeZone = CommunityScheduleClock.calendar.timeZone
         formatter.dateFormat = "yyyyMMdd"
         return formatter.string(from: date)
     }
 
-    public static func shortDateLabel(for date: Date, calendar: Calendar = .current) -> String {
+    public static func shortDateLabel(for date: Date, calendar: Calendar? = nil) -> String {
+        let calendar = calendar ?? CommunityScheduleClock.calendar
         if calendar.isDateInToday(date) {
             return "今天 (\(monthDay(date)))"
         }
@@ -147,6 +150,7 @@ public enum SZUDateFormatting {
         let formatter = DateFormatter()
         formatter.calendar = calendar
         formatter.locale = Locale(identifier: "zh_CN")
+        formatter.timeZone = CommunityScheduleClock.calendar.timeZone
         formatter.dateFormat = "M月d日 E"
         return formatter.string(from: date)
     }
@@ -154,6 +158,7 @@ public enum SZUDateFormatting {
     public static func timeString(from date: Date) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "zh_CN")
+        formatter.timeZone = CommunityScheduleClock.calendar.timeZone
         formatter.dateFormat = "HH:mm:ss"
         return formatter.string(from: date)
     }
@@ -161,6 +166,7 @@ public enum SZUDateFormatting {
     private static func monthDay(_ date: Date) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "zh_CN")
+        formatter.timeZone = CommunityScheduleClock.calendar.timeZone
         formatter.dateFormat = "M/d"
         return formatter.string(from: date)
     }

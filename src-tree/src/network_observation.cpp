@@ -2,9 +2,10 @@
 #include "status.h"
 #include "auth_policy.h"
 #include "app_version.h"
+#include "eportal_request.h"
+#include "eportal_json.h"
 
 #include <nlohmann/json.hpp>
-#include <CoreFoundation/CoreFoundation.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -325,16 +326,6 @@ namespace Observation
         return result;
     }
 
-    bool IsDormitoryResponse(const std::string& body)
-    {
-        const auto data = Jsonp(body);
-        if (!data.is_object()) return false;
-        const auto message = data.find("msg");
-        // The empty-account response is specific to this read-only portal probe.
-        return data.contains("result") && data.contains("ret_code") &&
-            message != data.end() && message->is_string() &&
-            message->get<std::string>().find("无法获取用户认证账号") != std::string::npos;
-    }
     namespace
     {
         std::string_view TrimPageSpace(std::string_view text)
@@ -361,55 +352,113 @@ namespace Observation
             return afterTitle.find(R"(<script src="a41.js?version=)") != page.npos ||
                 afterTitle.find(R"(<script src="a41.js">)") != page.npos;
         }
-        nlohmann::json DormitoryJson(std::string_view bytes)
+        nlohmann::json DormitoryCallback(std::string_view bytes)
         {
-            auto json = nlohmann::json::parse(bytes, nullptr, false);
-            if (!json.is_discarded()) return json;
-            // Some display fields in the real JSONP use GBK. Decode the complete payload
-            // before parsing: GB18030 multibyte characters can include an ASCII backslash.
-            auto decoded = CFStringCreateWithBytes(nullptr, reinterpret_cast<const UInt8*>(bytes.data()),
-                bytes.size(), kCFStringEncodingGB_18030_2000, false);
-            if (!decoded) return {};
-            const auto length = CFStringGetLength(decoded);
-            std::string utf8(CFStringGetMaximumSizeForEncoding(length, kCFStringEncodingUTF8), '\0');
-            CFIndex written = 0;
-            const auto converted = CFStringGetBytes(decoded, CFRangeMake(0, length), kCFStringEncodingUTF8,
-                0, false, reinterpret_cast<UInt8*>(utf8.data()), utf8.size(), &written);
-            CFRelease(decoded);
-            if (converted != length) return {};
-            utf8.resize(written);
-            return nlohmann::json::parse(utf8, nullptr, false);
-        }
-        struct DormitoryStatus
-        {
-            Session session = Session::Unknown;
-            bool hasDrcomFields = false;
-        };
-        DormitoryStatus ReadDormitoryStatus(const HttpResult& response)
-        {
-            if (!response.Ok() || response.status != 200) return {};
-            auto body = TrimPageSpace(response.body);
+            auto body = TrimPageSpace(bytes);
             constexpr std::string_view callback = "dr1003(";
             if (body.substr(0, callback.size()) != callback) return {};
             body.remove_prefix(callback.size());
             if (!body.empty() && body.back() == ';') body.remove_suffix(1);
             if (body.empty() || body.back() != ')') return {};
             body.remove_suffix(1);
-            const auto json = DormitoryJson(body);
+            return EPortal::ParseJson(body);
+        }
+
+        // Read literal terminal fields only. Never evaluate a script or take the
+        // destination of a credential request from the page or a redirect.
+        std::string PageValue(std::string_view page, std::string_view name)
+        {
+            for (size_t pos = 0; (pos = page.find(name, pos)) != page.npos; pos += name.size())
+            {
+                if (pos && std::string_view(" \r\n\t;,").find(page[pos - 1]) == page.npos) continue;
+                auto tail = TrimPageSpace(page.substr(pos + name.size()));
+                if (tail.empty() || tail.front() != '=') continue;
+                tail = TrimPageSpace(tail.substr(1));
+                if (tail.empty() || (tail.front() != '\'' && tail.front() != '"')) continue;
+                const auto end = tail.find(tail.front(), 1);
+                if (end > 1 && end <= 18) return std::string(tail.substr(1, end - 1));
+            }
+            return {};
+        }
+
+        struct DormitoryStatus
+        {
+            Session session = Session::Unknown;
+            bool hasDrcomFields = false;
+            std::string userIp, userMac;
+
+            template<class Field> void ReadTerminal(Field get)
+            {
+                // Same order as a41.js. Behind NAT the local en0 IP belongs to
+                // the router's LAN and is not the address the portal authenticates.
+                for (auto name : {"v46ip", "ss5", "v4ip"})
+                {
+                    if (!userIp.empty()) break;
+                    const auto value = get(name);
+                    if (EPortal::ValidUserIp(value)) userIp = value;
+                }
+                if (userIp.empty())
+                {
+                    const auto hex = get("ss3");
+                    if (hex.size() == 8 && hex.find_first_not_of("0123456789abcdefABCDEF") == hex.npos)
+                    {
+                        std::string ip;
+                        for (size_t i = 0; i < 8; i += 2)
+                        {
+                            if (i) ip += '.';
+                            ip += std::to_string(std::stoul(hex.substr(i, 2), nullptr, 16));
+                        }
+                        if (EPortal::ValidUserIp(ip)) userIp = ip;
+                    }
+                }
+                for (auto name : {"ss4", "olmac"})
+                {
+                    if (!userMac.empty()) break;
+                    auto mac = get(name);
+                    mac.erase(std::remove_if(mac.begin(), mac.end(),
+                        [](char c) { return c == '-' || c == ':'; }), mac.end());
+                    if (EPortal::ValidUserMac(mac) && mac != "000000000000" && mac != "111111111111")
+                        userMac = mac;
+                }
+            }
+        };
+        DormitoryStatus ReadDormitoryStatus(const HttpResult& response)
+        {
+            if (!response.Ok() || response.status != 200) return {};
+            const auto json = DormitoryCallback(response.body);
             if (!json.is_object()) return {};
             const auto result = json.find("result");
             if (result == json.end() || !result->is_number_integer() || (*result != 0 && *result != 1)) return {};
             // The short offline reply needs a second dormitory fingerprint. A full
             // chkstatus response carries these Dr.COM session/controller fields itself.
+            DormitoryStatus status;
+            status.session = *result == 1 ? Session::Online : Session::Offline;
+            status.ReadTerminal([&](const char* key) {
+                const auto item = json.find(key);
+                return item != json.end() && item->is_string() ? item->get<std::string>() : std::string{};
+            });
             for (const auto* name : {"uid", "v4ip", "AC", "ss4"})
             {
                 const auto field = json.find(name);
                 if (field == json.end() || !field->is_string())
-                    return {*result == 1 ? Session::Online : Session::Offline, false};
+                    return status;
             }
-            return {*result == 1 ? Session::Online : Session::Offline, true};
+            status.hasDrcomFields = true;
+            return status;
         }
     }
+    bool IsDormitoryConfig(const std::string& body)
+    {
+        // Public config used by the SZU desktop login page. Unrelated Dr.COM
+        // deployments and error pages on a private IP are not campus proof.
+        const auto config = DormitoryCallback(body);
+        if (!config.is_object() || !config.contains("code") || config["code"] != 1 ||
+            !config.contains("data") || !config["data"].is_object()) return false;
+        const auto& data = config["data"];
+        return data.contains("page_name") && data["page_name"] == "szu20201219_20211224135550" &&
+               data.contains("login_method") && (data["login_method"] == "1" || data["login_method"] == 1);
+    }
+
     bool IsTeachingResponse(const std::string& body)
     {
         const auto data = Jsonp(body);
@@ -644,8 +693,8 @@ namespace Observation
                 ? (Jsonp(teaching.body).value("error", "") == "ok" ? Session::Online : Session::Offline)
                 : Session::Unknown;
             // A generic Dr.COM status on a private IP never establishes campus identity.
-            // The original login API fingerprint or the private-address SZU TLS service must confirm it.
-            const auto check = ReadDormitoryStatus(status);
+            // The SZU page config or the private-address SZU TLS service must confirm it.
+            auto check = ReadDormitoryStatus(status);
             const bool dormOnlineVerified = check.session == Session::Online &&
                 (dormApi || (srun && (DormitoryPage(page) || check.hasDrcomFields)));
             const bool dormCaptiveVerified = captivePortal == Portal::Dormitory &&
@@ -697,6 +746,13 @@ namespace Observation
                 context.evidence = "物理网络上的深大教学门户返回了可识别的在线状态响应";
             }
             else context.evidence = "未通过物理网络确认深大认证门户；不会提交账号密码";
+            if (context.portal == Portal::Dormitory)
+            {
+                if (DormitoryPage(page))
+                    check.ReadTerminal([&](const char* name) { return PageValue(page.body, name); });
+                context.dormUserIp = check.userIp;
+                context.dormUserMac = check.userMac;
+            }
             return context;
         }
     }
@@ -726,8 +782,11 @@ namespace Observation
         auto status = std::async(std::launch::async, [&] {
             return Get("http://172.30.255.42/drcom/chkstatus?callback=dr1003", &env, {}, {}, 1500, cancelled);
         });
-        const auto api = Get("http://172.30.255.42:801/eportal/portal/login", &env, {}, {}, 1500, cancelled);
-        const bool recognizedApi = api.Ok() && api.status == 200 && IsDormitoryResponse(api.body);
+        // A monitor can run several times during one login. Never spend login
+        // requests on discovery, including the final pre-submit refresh.
+        const auto api = Get("http://172.30.255.42:801/eportal/portal/page/loadConfig?callback=dr1003",
+                             &env, {}, {}, 1500, cancelled);
+        const bool recognizedApi = api.Ok() && api.status == 200 && IsDormitoryConfig(api.body);
         const auto teachingResult = teaching.get();
         const auto dormStatus = status.get();
         if (IsCancelled(cancelled)) { context.evidence = "网络识别已取消"; return context; }
@@ -740,23 +799,30 @@ namespace Observation
         HttpResult page;
         Portal captivePortal = Portal::None;
         std::string captiveAcId, captiveRedirect;
-        if (!recognizedApi && !srunOnline && !IsCancelled(cancelled))
+        if (!srunOnline && !IsCancelled(cancelled))
         {
-            if (check.session == Session::Online && !check.hasDrcomFields && srun)
-                page = Get("http://172.30.255.42/", &env, {}, {}, 1500, cancelled);
-            else if (check.session != Session::Online && srun)
+            if (check.session != Session::Online && srun)
             {
+                // Both web servers can be reachable on teaching Wi-Fi. A
+                // physical teaching redirect outranks a reachable dorm config.
                 const auto captive = ProbeCaptivePortal(env, 1200, cancelled);
                 captivePortal = captive.redirectedPortal;
                 captiveAcId = captive.rawAcId;
                 captiveRedirect = captive.rawRedirectUrl;
-                if (captivePortal == Portal::Dormitory && !IsCancelled(cancelled))
-                    page = Get("http://172.30.255.42/", &env, {}, {}, 1200, cancelled);
             }
+            const bool pageForIdentity = !recognizedApi && srun &&
+                ((check.session == Session::Online && !check.hasDrcomFields) || captivePortal == Portal::Dormitory);
+            const bool pageForTerminal = check.session != Session::Online &&
+                (recognizedApi || captivePortal == Portal::Dormitory) && captivePortal != Portal::Teaching &&
+                (check.userIp.empty() || check.userMac.empty());
+            if ((pageForIdentity || pageForTerminal) && !IsCancelled(cancelled))
+                page = Get("http://172.30.255.42/", &env, {}, {}, 1500, cancelled);
         }
         if (IsCancelled(cancelled)) { context.evidence = "网络识别已取消"; return context; }
-        return IdentifyCampus(env, recognizedApi, page, dormStatus, teachingResult.first, teachingResult.second,
+        context = IdentifyCampus(env, recognizedApi, page, dormStatus, teachingResult.first, teachingResult.second,
             captivePortal, captiveAcId, captiveRedirect);
+        context.dormServiceStatus = api.status;
+        return context;
     }
 #ifdef AUTOSZUWEB_NETWORK_TESTING
     Campus Testing::IdentifyPortal(bool dormApi, const HttpResult& page, const HttpResult& status,
@@ -1027,6 +1093,13 @@ namespace Observation
             }},
             {"verdict", snap.verdict}
         };
+        if (snap.campus.portal == Portal::Dormitory)
+        {
+            auto& dorm = payload["campus"];
+            dorm["terminal_ip_available"] = !snap.campus.dormUserIp.empty();
+            dorm["terminal_mac_available"] = !snap.campus.dormUserMac.empty();
+            dorm["config_http_status"] = snap.campus.dormServiceStatus;
+        }
         if (wifiReadiness)
         {
             const std::string reason = wifiReadiness(snap.campus);

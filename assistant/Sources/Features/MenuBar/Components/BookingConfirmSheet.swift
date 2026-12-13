@@ -148,12 +148,30 @@ struct LibraryBookingDetail: View {
         self.manager = manager; self.submit = submit; self.official = official; self.close = close
     }
 
+    private var startChoices: [String] {
+        var values = LibraryTimePickerHelper.startOptions(in: selection.slot, minDuration: selection.cabin.minResvMinutes)
+        if let draft, draft.selectionID == selection.id, draft.start >= selection.slot.startTime,
+           let a = LibrarySlotBuilder.parseHHMM(draft.start), let b = LibrarySlotBuilder.parseHHMM(selection.slot.endTime),
+           b - a >= selection.cabin.minResvMinutes, !values.contains(draft.start) { values.append(draft.start) }
+        return values.sorted()
+    }
     private var start: String {
         if let draft, draft.selectionID == selection.id,
-           LibraryTimePickerHelper.startOptions(in: selection.slot, minDuration: selection.cabin.minResvMinutes).contains(draft.start) {
+           startChoices.contains(draft.start) {
             return draft.start
         }
         return selection.slot.startTime
+    }
+    private var endChoices: [String] {
+        let cabin = selection.cabin, slot = selection.slot
+        var values = LibraryTimePickerHelper.endOptions(for: start, in: slot, minDuration: cabin.minResvMinutes,
+                                                        maxDuration: cabin.maxResvMinutes, requested: minutes)
+        if let draft, draft.selectionID == selection.id, draft.start == start, draft.end <= slot.endTime,
+           let a = LibrarySlotBuilder.parseHHMM(start), let b = LibrarySlotBuilder.parseHHMM(draft.end),
+           b - a >= cabin.minResvMinutes, b - a <= cabin.maxResvMinutes, !values.contains(draft.end) {
+            values.append(draft.end)
+        }
+        return values.sorted()
     }
     private func initialEnd(_ value: String) -> String {
         LibraryTimePickerHelper.defaultEnd(for: value, in: selection.slot, minDuration: selection.cabin.minResvMinutes,
@@ -162,8 +180,7 @@ struct LibraryBookingDetail: View {
 
     var body: some View {
         let cabin = selection.cabin, slot = selection.slot
-        let options = LibraryTimePickerHelper.endOptions(for: start, in: slot, minDuration: cabin.minResvMinutes,
-                                                        maxDuration: cabin.maxResvMinutes, requested: minutes)
+        let options = endChoices
         let storedEnd = draft.flatMap { $0.selectionID == selection.id && $0.start == start && options.contains($0.end) ? $0.end : nil }
         let end = storedEnd ?? initialEnd(start)
         VStack(alignment: .leading, spacing: 10) {
@@ -181,12 +198,19 @@ struct LibraryBookingDetail: View {
                     Picker("开始", selection: Binding(get: { start }, set: { value in
                         draft = .init(selectionID: selection.id, start: value, end: initialEnd(value))
                     })) {
-                        ForEach(LibraryTimePickerHelper.startOptions(in: slot, minDuration: cabin.minResvMinutes), id: \.self) { Text($0) }
+                        ForEach(startChoices, id: \.self) { Text($0) }
                     }
                     Picker("结束", selection: Binding(get: { end }, set: { value in
                         draft = .init(selectionID: selection.id, start: start, end: value)
                     })) { ForEach(options, id: \.self) { Text($0) } }
                 }.controlSize(.regular)
+                if let warning = manager.conflict(day: selection.date, start: start, end: end) {
+                    Label(warning, systemImage: "calendar.badge.exclamationmark").font(.callout).foregroundStyle(.orange)
+                }
+                let full = manager.meetsDuration(start: start, end: end)
+                if !full {
+                    Text("已要求完整时长，请选择至少 \(minutes) 分钟，或在设置中关闭此限制。").font(.callout).foregroundStyle(.secondary)
+                }
                 if let id = Int(cabin.id) {
                     let request = LibraryBookingRequest(devId: id, cabinName: cabin.name, floor: cabin.floor,
                         date: selection.date, startTime: start, endTime: end)
@@ -195,7 +219,7 @@ struct LibraryBookingDetail: View {
                         PendingReceiptActions(confirmed: manager.receiptWasConfirmed(key), check: { Task { await manager.checkPendingReceipt(key) } }, allowNew: { manager.allowNewBooking(afterChecking: key) })
                     } else {
                         Button(submitting ? "正在处理…" : "预约 \(start)–\(end)") { submit(request) }
-                            .buttonStyle(.borderedProminent).controlSize(.large).disabled(!enabled || !options.contains(end))
+                            .buttonStyle(.borderedProminent).controlSize(.large).disabled(!enabled || !full || !options.contains(end))
                     }
                 }
             } else if let n = cabin.minimumParticipants, n > 1 {

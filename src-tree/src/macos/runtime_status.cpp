@@ -58,11 +58,13 @@ namespace
         data["manual_auth_pending"] = snapshot.manualAuthPending;
         data["auto_auth"] = snapshot.autoAuth;
         data["retry_text"] = snapshot.retryText;
+        data["retry_blocked"] = snapshot.retryBlocked;
         data["monitor_interval"] = snapshot.monitorInterval;
         data["next_check_at"] = snapshot.nextCheckTime;
         data["probe_count"] = snapshot.probeCount;
         data["power_saving"] = snapshot.powerSaving;
         data["online_since"] = snapshot.onlineSince;
+        data["campus_verified_at"] = snapshot.campusVerifiedAt;
         return data;
     }
 

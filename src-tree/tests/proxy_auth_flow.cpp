@@ -1,6 +1,7 @@
 #include "verified_auth.h"
 #include "event_history.h"
 #include "file_path.h"
+#include "json_store.h"
 #include "notify.h"
 #include "proxy_pause.h"
 #include "proxy_tunnel.h"
@@ -9,6 +10,8 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 namespace
@@ -31,6 +34,9 @@ namespace
         bool restoreFails = false;
         bool managedTunnel = true;
         bool manual = false;
+        bool alreadyOnline = false;
+        long configStatus = 0;
+        std::string savedKey;
         bool directOnline = false;
         bool directIntercept = false;
         Connectivity beforePause, afterRestore;
@@ -63,9 +69,11 @@ namespace
     Auth::Verified Run(bool investigate = false)
     {
         Auth::Route route;
+        route.savedCredentialKey = fixture.savedKey;
         Observation::Campus campus;
         campus.env = route.env;
         campus.portal = investigate ? Observation::Portal::None : fixture.initialPortal;
+        campus.dormServiceStatus = fixture.configStatus;
         Observation::CampusHint hint(directory);
         const auto result = Auth::RunVerifiedAuth("fixture-user", "fixture-password", campus,
             fixture.manual, route, hint, true, investigate);
@@ -162,9 +170,129 @@ Auth::Result Authenticate(const std::string& user, const std::string& password, 
         "credentials are submitted only to a confirmed current portal");
     Auth::Result result;
     result.failure = fixture.network.tunnelDefault ? fixture.first : fixture.second;
-    if (result.failure == Auth::Failure::Server) result.message = "E2901 ldap_bind error";
-    result.ok = result.failure == Auth::Failure::None;
+    if (result.failure == Auth::Failure::Server)
+        result.message = campus.portal == Observation::Portal::Dormitory ? "认证服务 HTTP 503" : "E2901 ldap_bind error";
+    result.alreadyOnline = fixture.alreadyOnline;
+    result.ok = result.failure == Auth::Failure::None && !result.alreadyOnline;
     return result;
+}
+
+static void TestDormitoryGuard()
+{
+    using Auth::Failure;
+    using Steps = std::vector<std::string>;
+    const auto key = Auth::SavedCredentialKey("cipher-account", "cipher-password");
+    const auto file = directory / "dormitory-auth.json";
+    const auto dorm = [&](bool manual, Failure outcome) {
+        fixture = {};
+        fixture.initialPortal = fixture.portal = Observation::Portal::Dormitory;
+        fixture.manual = manual;
+        fixture.savedKey = key;
+        fixture.first = outcome;
+    };
+    Check(key.size() == 64 && key != Auth::SavedCredentialKey("cipher-accoun", "tcipher-password") &&
+          Auth::SavedCredentialKey("", "placeholder").empty(), "saved credential identity includes both boundaries");
+
+    // The manual CLI exits before the resident acquires the lock. Nothing in
+    // the parent process has observed its submission or proxy state.
+    const auto child = fork();
+    if (child == 0)
+    {
+        dorm(true, Failure::Server);
+        const auto result = Run();
+        _exit(result.auth.failure == Failure::Server && !result.pauseAttempted &&
+              fixture.steps == Steps{"first-login"} && !failures ? 0 : 1);
+    }
+    int status = 0;
+    Check(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "a manual dormitory 503 does not pause the tunnel or issue a second login");
+    const auto server = Auth::ReadDormitoryGuard(key);
+    Check(server.failure == Failure::Server && server.retryAfter > 0 && server.retryAfter <= 120 &&
+          !server.revision.empty(), "server cooldown is shared with the resident");
+    struct stat info{};
+    nlohmann::json data;
+    Check(stat(file.c_str(), &info) == 0 && (info.st_mode & 0777) == 0600 &&
+          JsonStore::Read(file, data) && data.size() == 3 && data["key"] == key &&
+          data["result"] == "server" && data["at"].is_number_integer() &&
+          data.dump().find("cipher-") == std::string::npos && data.dump().find("fixture-") == std::string::npos,
+          "the private receipt contains only a digest, a timestamp and a fixed outcome");
+    dorm(false, Failure::None);
+    fixture.network.defaultInterface = "utun7";
+    const auto deferred = Run();
+    Check(deferred.dormitoryDeferred && deferred.auth.failure == Failure::Server && fixture.steps.empty() &&
+          fixture.events.empty() && Auth::ReadDormitoryGuard(key).revision == server.revision,
+          "route churn cannot bypass or extend the manual cooldown");
+    Check(Auth::ReadDormitoryGuard(Auth::SavedCredentialKey("new-account", "cipher-password")).revision.empty() &&
+          Auth::ReadDormitoryGuard(Auth::SavedCredentialKey("cipher-account", "new-password")).revision.empty(),
+          "changed credentials have no inherited cooldown");
+    if (data.is_object() && data["at"].is_number_integer())
+    {
+        std::string error;
+        data["at"] = data["at"].get<long long>() - 120'000'000;
+        Check(JsonStore::AtomicReplacePrivateFile(file, data.dump(), error) &&
+              Auth::ReadDormitoryGuard(key).revision.empty(), "expired server cooldown releases automatic login");
+    }
+    dorm(false, Failure::Server);
+    Check(Run().auth.failure == Failure::Server && fixture.steps == Steps{"first-login"},
+          "an automatic dormitory 503 also stops after one attempt");
+
+    for (const auto rejection : {Failure::Credentials, Failure::AccountRestricted})
+    {
+        dorm(true, rejection);
+        Check(Run().auth.failure == rejection && fixture.steps == Steps{"first-login"},
+              "explicit manual retry is available but rejection never retries the proxy");
+        const auto blocked = Auth::ReadDormitoryGuard(key);
+        Check(blocked.failure == rejection && !blocked.revision.empty() && !blocked.accepted,
+              "a fresh account rejection publishes its own receipt");
+        dorm(true, Failure::Server);
+        Check(Run().auth.failure == Failure::Server && Auth::ReadDormitoryGuard(key).revision == blocked.revision,
+              "a later manual 503 cannot clear an earlier account rejection");
+        dorm(true, Failure::None);
+        fixture.alreadyOnline = true;
+        Check(Run().Recovered() && Auth::ReadDormitoryGuard(key).revision == blocked.revision,
+              "an existing working connection is not a test of the saved password");
+        dorm(false, Failure::None);
+        Check(Run().dormitoryDeferred && fixture.steps.empty(), "automatic login respects the saved-account block");
+        dorm(false, Failure::None);
+        Check(Run(true).dormitoryDeferred && fixture.steps == Steps{"pause","identify","direct-probe","restore"},
+              "a hidden dormitory portal applies the block before direct login and restores the tunnel");
+        dorm(true, Failure::None);
+        fixture.savedKey.clear();
+        Check(Run().auth.ok && Auth::ReadDormitoryGuard(key).revision == blocked.revision,
+              "a one-off account cannot clear the saved-account block");
+        fixture = {}; fixture.savedKey = key; fixture.first = Failure::None;
+        Check(Run().auth.ok && Auth::ReadDormitoryGuard(key).revision == blocked.revision,
+              "teaching authentication neither consults nor changes the dormitory block");
+        dorm(true, Failure::None);
+        const auto success = Run();
+        const auto accepted = Auth::ReadDormitoryGuard(key);
+        Check(success.auth.ok && accepted.accepted && accepted.failure == Failure::None &&
+              !accepted.revision.empty() && accepted.revision != blocked.revision,
+              "actual acceptance of the saved credentials releases the block");
+        dorm(false, Failure::None);
+        Check(accepted.retryAfter > 0 && accepted.retryAfter <= 60 &&
+              Run().dormitoryDeferred && fixture.steps.empty(),
+              "the resident allows an accepted manual login to activate without an immediate second password");
+    }
+
+    dorm(false, Failure::Credentials);
+    fixture.savedKey = Auth::SavedCredentialKey("unchanged-card", "former-password");
+    Check(Run().auth.failure == Failure::Credentials && Auth::ReadDormitoryGuard(fixture.savedKey).failure == Failure::Credentials,
+          "a refused password creates a persistent guard for that particular pair");
+    dorm(false, Failure::None);
+    const auto updatedKey = Auth::SavedCredentialKey("unchanged-card", "replacement-password");
+    fixture.savedKey = updatedKey;
+    fixture.alreadyOnline = true;
+    Check(Run().Recovered() && Auth::ReadDormitoryGuard(updatedKey).revision.empty(),
+          "a handset session after sync cannot masquerade as a password acceptance");
+    dorm(false, Failure::None);
+    fixture.savedKey = updatedKey;
+    const auto autoLogin = Run();
+    Check(autoLogin.auth.ok && autoLogin.Recovered() && Auth::ReadDormitoryGuard(updatedKey).accepted &&
+          fixture.steps == Steps{"first-login","default-probe","comparison-probe"},
+          "the next automatic login with a replacement password checks both paths and never switches the proxy");
+    fixture.steps.clear();
+    Check(Run().dormitoryDeferred && fixture.steps.empty(), "successful replacement login is not duplicated");
 }
 
 int main()
@@ -184,6 +312,25 @@ int main()
     char path[] = "/tmp/autoszu-proxy-flow-XXXXXX";
     if (!mkdtemp(path)) return 2;
     directory = path;
+    TestDormitoryGuard();
+
+    for (auto failure : {Auth::Failure::Rejected, Auth::Failure::Protocol, Auth::Failure::None})
+    {
+        fixture = {}; fixture.first = failure; fixture.beforePause = {false, false};
+        fixture.initialPortal = fixture.portal = Observation::Portal::Dormitory;
+        const auto result = Run();
+        Check(!result.pauseAttempted && result.auth.failure == failure && !result.Recovered() &&
+              std::count(fixture.steps.begin(), fixture.steps.end(), "first-login") == 1,
+              "neither a dorm reply nor pending activation causes a tunnel toggle and another submission");
+    }
+    fixture = {}; fixture.configStatus = 503;
+    Check(!Run(true).pauseAttempted && fixture.steps.empty(),
+          "unconfirmed campus plus failed dorm config cannot trigger a proxy switch");
+    fixture = {}; fixture.portal = Observation::Portal::Dormitory; fixture.second = Auth::Failure::Credentials;
+    const auto discoveredRejection = Run(true);
+    Check(discoveredRejection.portal == Observation::Portal::Dormitory &&
+          discoveredRejection.auth.failure == Auth::Failure::Credentials,
+          "a dorm rejection found on the physical route belongs to the dorm retry policy only");
 
     for (bool manual : {false, true})
     {

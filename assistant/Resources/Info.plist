@@ -26,6 +26,8 @@
 	<string>public.app-category.utilities</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>$(MACOSX_DEPLOYMENT_TARGET)</string>
+	<key>NSCalendarsWriteOnlyAccessUsageDescription</key>
+	<string>仅在你点击加入日历时，把已确认的预约添加到默认日历。</string>
 	<key>LSUIElement</key>
 	<true/>
 	<key>SUFeedURL</key>

@@ -2,8 +2,10 @@
 #include "wifi_recovery.h"
 
 #include "app_version.h"
+#include "auth_attempt.h"
 #include "campus_hint.h"
 #include "config.h"
+#include "config_revision.h"
 #include "event_history.h"
 #include "file_path.h"
 #include "global_cli.h"
@@ -24,6 +26,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unistd.h>
@@ -106,7 +109,7 @@ namespace Commands
         }
 
         bool LoadSavedCredentials(const fs::path& configPath, std::string& account,
-                                  std::string& password, std::string& error)
+                                  std::string& password, std::string& key, std::string& error)
         {
             nlohmann::json data;
             if (!JsonStore::Read(configPath, data) || !data.is_object())
@@ -120,14 +123,17 @@ namespace Commands
                 error = "配置中尚未保存账号或密码";
                 return false;
             }
-            account = DecryptStr(data["Account"].get<std::string>());
-            password = DecryptStr(data["Password"].get<std::string>());
+            const auto& encryptedAccount = data["Account"].get_ref<const std::string&>();
+            const auto& encryptedPassword = data["Password"].get_ref<const std::string&>();
+            account = DecryptStr(encryptedAccount);
+            password = DecryptStr(encryptedPassword);
             if (account.empty() || password.empty())
             {
                 const std::string detail = GetCredentialError();
                 error = detail.empty() ? "无法解密已保存的校园网凭据" : detail;
                 return false;
             }
+            key = Auth::SavedCredentialKey(encryptedAccount, encryptedPassword);
             return true;
         }
 
@@ -136,11 +142,16 @@ namespace Commands
             EnsureSecureDataDir();
             std::string account = parsed.account;
             std::string password;
+            std::string savedKey;
             std::string error;
+            Auth::Route route;
             if (parsed.saved)
             {
                 const fs::path configPath = RequireConfigPath();
-                if (!LoadSavedCredentials(configPath, account, password, error))
+                route.settingsChanged = [configPath, before = Settings::FileRevision(configPath)] {
+                    return !before.Matches(configPath);
+                };
+                if (!LoadSavedCredentials(configPath, account, password, savedKey, error))
                     throw CommandError("credentials_unavailable", error);
             }
             else
@@ -149,7 +160,7 @@ namespace Commands
                     throw CommandError("password_input", error, 2);
             }
 
-            Auth::Route route;
+            route.savedCredentialKey = savedKey;
             Observation::CampusHint hint(GetConfigPath().parent_path());
             const Operation::Cancelled cancelled = [&] { return route.Stale(); };
             const auto context = Observation::DetectCampus(route.env, cancelled);
@@ -499,6 +510,29 @@ namespace Commands
             else if (command == "config show")
             {
                 data = BuildConfigSummary();
+            }
+            else if (command == "config compare-campus" || command == "config sync-campus")
+            {
+                const auto* embedded = std::getenv("AUTOSZUWEB_EMBEDDED");
+                std::string card, password, error;
+                if (!embedded || std::string(embedded) != "1" || !parsed.json || isatty(STDIN_FILENO) ||
+                    !Cli::ReadPasswordLine(std::cin, card, error) ||
+                    !Cli::ReadPasswordLine(std::cin, password, error) || std::cin.peek() != EOF)
+                    throw CommandError("invalid_input", "无法核对本机校园网配置", 2);
+                const auto path = RequireConfigPath();
+                const bool apply = command == "config sync-campus";
+                std::optional<Auth::Attempt> attempt;
+                if (apply && !attempt.emplace(path.parent_path()).Acquired())
+                    throw CommandError("busy", "正在认证，请稍后再更新", 75);
+                using State = Settings::CampusPassword;
+                switch (Settings::CheckCampusPassword(path, card, password, apply))
+                {
+                    case State::Matches: data = {{"comparison", "matches"}}; break;
+                    case State::Differs: data = {{"comparison", "differs"}}; break;
+                    case State::DifferentCard: data = {{"comparison", "different_card"}}; break;
+                    case State::Updated: data = {{"comparison", "updated"}}; break;
+                    default: throw CommandError("config_unavailable", "无法核对本机配置，请检查已保存的账号");
+                }
             }
             else if (command == "config set-credentials")
             {

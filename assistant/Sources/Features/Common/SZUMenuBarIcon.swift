@@ -4,12 +4,16 @@ import AppKit
 ///
 /// 校徽矢量来自 `Resources/SZUEmblem.pdf`（学校官方标识的原始路径，非重绘）。
 enum SZUMenuBarIcon {
-    static func emblem(for state: CampusNetworkSnapshot.State) -> NSImage? {
+    static func emblem(for state: CampusNetworkSnapshot.State, countdown: String? = nil) -> NSImage? {
         guard let url = Bundle.main.url(forResource: "SZUEmblem", withExtension: "pdf"),
               let emblem = NSImage(contentsOf: url) else { return nil }
 
         let showsBadge = !state.isOnline
-        let size = NSSize(width: showsBadge ? 27 : 18, height: 18)
+        let iconWidth: CGFloat = showsBadge ? 27 : 18
+        let caption = countdown.map { NSAttributedString(string: $0, attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium), .foregroundColor: NSColor.black
+        ]) }
+        let size = NSSize(width: iconWidth + (caption.map { ceil($0.size().width) + 4 } ?? 0), height: 18)
         let image = NSImage(size: size, flipped: false) { _ in
             emblem.draw(
                 in: NSRect(x: 0, y: 0, width: 18, height: 18),
@@ -21,10 +25,11 @@ enum SZUMenuBarIcon {
                let symbol = NSImage(systemSymbolName: badgeSymbol(for: state), accessibilityDescription: nil) {
                 symbol.draw(in: NSRect(x: 19, y: 0, width: 8, height: 8))
             }
+            if let caption { caption.draw(at: NSPoint(x: iconWidth + 4, y: floor((18 - caption.size().height) / 2))) }
             return true
         }
         image.isTemplate = true
-        image.accessibilityDescription = accessibleText(for: state)
+        image.accessibilityDescription = accessibleText(for: state) + (countdown.map { "，预约还有" + $0 } ?? "")
         return image
     }
 

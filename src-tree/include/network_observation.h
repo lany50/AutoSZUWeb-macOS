@@ -81,11 +81,15 @@ namespace Observation
         std::string acId;
         std::string redirectUrl;
         std::string evidence;
+        // Current physical portal's view of this terminal, never logged or cached on disk.
+        // A dorm router can give the Mac a different address from the one seen by Dr.COM.
+        std::string dormUserIp, dormUserMac;
+        long dormServiceStatus = 0;
         bool Confirmed() const { return portal != Portal::None; }
     };
     // A private IP alone is never enough to authorize authentication.
     Campus DetectCampus(const Environment& env, const Operation::Cancelled& cancelled = {});
-    bool IsDormitoryResponse(const std::string& body);
+    bool IsDormitoryConfig(const std::string& body);
     bool IsTeachingResponse(const std::string& body);
     const char* PortalName(Portal portal);
 

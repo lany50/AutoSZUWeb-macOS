@@ -51,6 +51,36 @@ namespace Settings
         }
         return result;
     }
+    CampusPassword CheckCampusPassword(const std::filesystem::path& path,
+        const std::string& card, const std::string& password, bool apply)
+    {
+        using Result = CampusPassword;
+        if (card.empty() || card.size() > 128 || card.find_first_not_of("0123456789") != card.npos ||
+            password.empty() || password.size() > 512 ||
+            std::any_of(password.begin(), password.end(), [](unsigned char c) { return c < 0x20 || c == 0x7f; }))
+            return Result::Unavailable;
+        nlohmann::json original;
+        if (!JsonStore::Read(path, original) || !HasCredentials(original)) return Result::Unavailable;
+        const auto account = DecryptStr(original["Account"].get<std::string>());
+        if (account.empty()) return Result::Unavailable;
+        if (account != card) return Result::DifferentCard;
+        const auto current = DecryptStr(original["Password"].get<std::string>());
+        if (current.empty()) return Result::Unavailable;
+        // Re-encryption would clear a rejection guard even for unchanged input.
+        if (current == password) return Result::Matches;
+        if (!apply) return Result::Differs;
+
+        const auto encrypted = EncryptStr(password);
+        if (encrypted.empty() || DecryptStr(encrypted) != password) return Result::Unavailable;
+        std::string error;
+        const bool saved = JsonStore::Update(path, false, [&](auto& data, std::string&) {
+            if (!HasCredentials(data) || data["Account"] != original["Account"] ||
+                data["Password"] != original["Password"]) return false;
+            data["Password"] = encrypted;
+            return true;
+        }, error);
+        return saved ? Result::Updated : Result::Unavailable;
+    }
     bool Save(const std::filesystem::path& path, const std::string& rawAccount,
               const std::string& password, const std::string& confirmation,
               const Preferences& preferences, std::string& error)

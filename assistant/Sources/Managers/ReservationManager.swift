@@ -32,6 +32,13 @@ public final class ReservationManager {
         (myReservationsState.payload ?? []).filter { $0.system == .sports && $0.status == .pendingPayment }
     }
 
+    private var clockTick = Date()
+    var menuCountdown: String? {
+        guard settings.showCountdown, settings.backgroundMode != .networkOnly else { return nil }
+        let items = myReservationsState.payload ?? []
+        return MenuBarPopoverView.countdown(in: items.filter { !staleReservationSources.contains($0.system) }, now: max(clockTick, Date()))
+    }
+
     var sportsPaymentSummary: String {
         let count = unpaidSportsOrders.count
         switch myReservationsState {
@@ -40,6 +47,9 @@ public final class ReservationManager {
         default:
             if staleReservationSources.contains(.sports) {
                 return count > 0 ? "上次 \(count) 笔 · 待核对" : "状态待核对"
+            }
+            if myReservationsState.payload?.contains(where: { $0.system == .sports && $0.status == .unverified }) == true {
+                return count > 0 ? "\(count) 笔待处理 · 另有待核对" : "状态待核对"
             }
             return count > 0 ? "\(count) 笔待处理" : "无待支付"
         }
@@ -59,17 +69,18 @@ public final class ReservationManager {
         try await CommunityHistoryService.fetch(profile: $0, accounts: $1)
     }
     private var needsHistoryRefresh = false
+    private var historyRevision = 0
     public private(set) var staleReservationSources: Set<ReservationSystemKind> = []
     public private(set) var paymentStatusMessage: String? = nil
     /// True when the campus SSO asked for 企业微信 / 短信 二次验证.
     public private(set) var needsSecondFactor = false
 
     public var selectedLibraryCampus: Campus
-    public var selectedLibraryDate: Date = Calendar.current.startOfDay(for: Date())
+    public var selectedLibraryDate: Date = CommunityScheduleClock.calendar.startOfDay(for: Date())
     public var selectedLibraryCategoryId: Int? = nil
 
     public var selectedSportsCampus: Campus
-    public var selectedSportsDate: Date = Calendar.current.startOfDay(for: Date())
+    public var selectedSportsDate: Date = CommunityScheduleClock.calendar.startOfDay(for: Date())
     public var selectedSportType: String = "全部"
     public var selectedSportsBookingMode: SportsBookingMode = .package
     public var selectedSportsTimeRange: String? = nil
@@ -79,10 +90,10 @@ public final class ReservationManager {
     var sportsBrowsing = SportsBrowsingState()
 
     var libraryQuery: LibraryQuery {
-        LibraryQuery(campus: selectedLibraryCampus, date: Calendar.current.startOfDay(for: selectedLibraryDate), category: selectedLibraryCategoryId)
+        LibraryQuery(campus: selectedLibraryCampus, date: CommunityScheduleClock.calendar.startOfDay(for: selectedLibraryDate), category: selectedLibraryCategoryId)
     }
     var sportsQuery: SportsQuery {
-        SportsQuery(campus: selectedSportsCampus, date: Calendar.current.startOfDay(for: selectedSportsDate),
+        SportsQuery(campus: selectedSportsCampus, date: CommunityScheduleClock.calendar.startOfDay(for: selectedSportsDate),
                     sport: selectedSportType, mode: selectedSportsBookingMode, time: selectedSportsTimeRange)
     }
 
@@ -105,6 +116,14 @@ public final class ReservationManager {
         return !isSubmittingSports && Date().timeIntervalSince(updated) < Self.defaultStaleAge
     }
 
+    let finder: SpaceFinderStore
+    let agenda: Timetable
+    let shortcuts: BookingShortcuts
+    @ObservationIgnored weak var workspace: AssistantSession?
+    private(set) var scheduledBookings: [AgendaEntry] = []
+    private var backgroundRevision = 0
+    private var recoveryTask: Task<Void, Never>?
+    private var finderTask: Task<Void, Never>?
     public let settings: SettingsStore
     public let networkMonitor: NetworkMonitor
     public let authManager: AuthenticationManager
@@ -149,6 +168,9 @@ public final class ReservationManager {
         self.libraryProvider = libraryProvider
         self.sportsProvider = sportsProvider
         self.settings = settings
+        finder = SpaceFinderStore(defaults: settings.preferencesDefaults)
+        agenda = Timetable(defaults: settings.preferencesDefaults)
+        shortcuts = BookingShortcuts(defaults: settings.preferencesDefaults)
         self.networkMonitor = networkMonitor
         self.authManager = authManager
         self.cacheManager = cacheManager
@@ -161,36 +183,162 @@ public final class ReservationManager {
         self.autoLoginService = autoLoginService
         self.selectedLibraryCampus = settings.defaultCampus
         self.selectedSportsCampus = settings.defaultCampus
+        finder.alignAccount(authManager)
+        shortcuts.switchAccount(reservationOwners()[.sports])
     }
 
     public func bootstrap() async {
+        networkMonitor.backgroundProbesEnabled = settings.backgroundMode != .networkOnly
         networkMonitor.start()
         launchAtLogin.refreshStatus()
-        if let liveLib = libraryProvider as? LiveLibraryProvider, let token = authManager.readLibraryToken(),
-           let verified = await liveLib.verifySession(), authManager.readLibraryToken() == token {
+        startStalenessWatchdog()
+        startWakeObserver()
+        networkMonitor.onRecovery = { [weak self] in self?.recoverAfterNetworkChange(wake: false) }
+        if settings.backgroundMode == .full, let liveLib = libraryProvider as? LiveLibraryProvider,
+           let token = authManager.readLibraryToken(), let verified = await liveLib.verifySession(),
+           authManager.readLibraryToken() == token {
             authManager.markLibraryStatus(verified)
         }
-        await refreshAll()
-        restartAutoRefreshTimer()
-        startStalenessWatchdog()
-        startSessionKeepAlive()
-        startWakeObserver()
+        await configureBackground()
     }
 
-    /// Mac 睡眠期间 Task.sleep 不计时，唤醒后立刻检查会话，而不是再等一个心跳周期。
+    func configureBackground() async {
+        backgroundRevision += 1
+        let revision = backgroundRevision
+        let mode = settings.backgroundMode
+        networkMonitor.backgroundProbesEnabled = mode != .networkOnly
+        sessionKeepAliveTask?.cancel()
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        finderTask?.cancel()
+        finderTask = nil
+        restartAutoRefreshTimer()
+        if mode == .networkOnly {
+            // Drop the old read even when its provider ignores cancellation. A manual
+            // refresh in this mode can start immediately and owns its own state.
+            historyRevision += 1
+            isRefreshingReservations = false
+            needsHistoryRefresh = false
+            alignHistoryOwners(reservationOwners())
+            staleReservationSources.formUnion(ReservationSystemKind.allCases)
+            if !historyBySource.isEmpty {
+                myReservationsState = .stale(data: MyReservationItem.ordered(historyBySource.values.flatMap(\.value)),
+                    updatedAt: historyBySource.values.map(\.savedAt).min() ?? Date(), source: .live,
+                    reason: "仅校园网模式 · 订单和提醒可能未更新")
+            } else { myReservationsState = .idle }
+            return
+        }
+        if mode == .full { startSessionKeepAlive() }
+        await backgroundRefresh()
+        guard backgroundRevision == revision, settings.backgroundMode == .full, !AppRuntime.isIsolated else { return }
+        finderTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.settings.backgroundMode == .full else { break }
+                await self.finder.tick(manager: self)
+                try? await Task.sleep(for: .seconds(600))
+            }
+        }
+    }
+
+    private func backgroundRefresh() async {
+        normalizeDates()
+        switch settings.backgroundMode {
+        case .full: await refreshAll()
+        case .energySaving: await refreshMyReservations()
+        case .networkOnly: break
+        }
+    }
+
     private func startWakeObserver() {
         guard wakeObserver == nil else { return }
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didWakeNotification,
-            object: nil,
-            queue: .main
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                // 等网络（Wi-Fi / 校园网认证）恢复后再刷新，避免把网络未就绪当成掉线。
-                try? await Task.sleep(for: .seconds(8))
-                await self?.refreshAll()
+            Task { @MainActor [weak self] in self?.recoverAfterNetworkChange(wake: true) }
+        }
+    }
+
+    private func recoverAfterNetworkChange(wake: Bool) {
+        clockTick = Date()
+        normalizeDates()
+        evaluateStaleness()
+        guard settings.backgroundMode != .networkOnly else { return }
+        if !wake, recoveryTask != nil { return }
+        recoveryTask?.cancel()
+        recoveryTask = Task { [weak self] in
+            guard let self else { return }
+            defer { if !Task.isCancelled { self.recoveryTask = nil } }
+            if wake {
+                let ready = await self.networkMonitor.waitForWakeRecovery()
+                guard ready, !Task.isCancelled else { return }
+                await self.backgroundRefresh()
+            } else {
+                if self.settings.backgroundMode == .full {
+                    if self.libraryState.errorKind != nil || self.libraryState.lastUpdatedAt == nil || self.libraryIsStale {
+                        await self.refreshLibrary(allowAutoLogin: false)
+                    }
+                    if self.sportsState.errorKind != nil || self.sportsState.lastUpdatedAt == nil || self.sportsIsStale {
+                        await self.refreshSports(allowAutoLogin: false)
+                    }
+                }
+                guard !Task.isCancelled, self.settings.backgroundMode != .networkOnly else { return }
+                if !self.staleReservationSources.isEmpty || self.myReservationsState.lastUpdatedAt == nil {
+                    await self.refreshMyReservations(retryOnly: self.staleReservationSources)
+                }
+            }
+            if !Task.isCancelled, self.settings.backgroundMode == .full {
+                await self.finder.tick(manager: self)
             }
         }
+    }
+
+    private var libraryIsStale: Bool { if case .stale = libraryState { return true }; return false }
+    private var sportsIsStale: Bool { if case .stale = sportsState { return true }; return false }
+
+    @discardableResult
+    func normalizeDates(now: Date = .now) -> Bool {
+        finder.expire(at: now)
+        let today = CommunityScheduleClock.calendar.startOfDay(for: now)
+        var changed = false
+        if selectedLibraryDate < today {
+            selectedLibraryDate = today
+            libraryBrowsing.selectedID = nil
+            libraryBrowsing.draft = nil
+            libraryState = .idle
+            libraryResultQuery = nil
+            changed = true
+        }
+        if selectedSportsDate < today {
+            selectedSportsDate = today
+            selectedSportsTimeRange = nil
+            sportsBrowsing.selectedID = nil
+            sportsState = .idle
+            sportsResultQuery = nil
+            changed = true
+        }
+        return changed
+    }
+
+    func finderLibrary(campus: Campus, date: Date) async throws -> LibraryScheduleSnapshot {
+        try await libraryProvider.fetchSchedule(campus: campus, date: date, categoryId: nil)
+    }
+
+    func currentHistoryOwner(_ item: MyReservationItem) -> String? {
+        guard let owner = historyOwners[item.system], owner == reservationOwners()[item.system],
+              !staleReservationSources.contains(item.system), !myReservationsState.isLoading,
+              historyBySource[item.system]?.value.contains(item) == true else { return nil }
+        return owner
+    }
+
+    func verifiedNotificationRow(_ row: String, owner: String) -> String? {
+        guard let item = myReservationsState.payload?.first(where: { $0.rowID == row }),
+              !staleReservationSources.contains(item.system), reservationOwners()[item.system] == owner,
+              historyOwners[item.system] == owner, item.status == .upcoming || item.status == .active else { return nil }
+        return row
+    }
+
+    func inform(_ title: String, detail: String? = nil) {
+        showToast(.init(kind: .info, title: title, detail: detail))
     }
 
     public func handleLibrarySessionCaptured(_ session: CapturedLibrarySession) async {
@@ -496,7 +644,7 @@ public final class ReservationManager {
 
     private func applySportsConditions(_ snapshot: SportsScheduleSnapshot, requested query: SportsQuery) {
         var changes: [String] = []
-        if !Calendar.current.isDate(query.date, inSameDayAs: snapshot.date) {
+        if !CommunityScheduleClock.calendar.isDate(query.date, inSameDayAs: snapshot.date) {
             changes.append("日期为 " + SZUDateFormatting.ymdString(from: snapshot.date))
         }
         if let mode = snapshot.effectiveMode, mode != query.mode { changes.append("场次为" + mode.displayName) }
@@ -534,6 +682,8 @@ public final class ReservationManager {
     }
 
     private func alignHistoryOwners(_ owners: [ReservationSystemKind: String]) {
+        finder.alignAccount(authManager)
+        shortcuts.switchAccount(owners[.sports])
         let changed = Set(ReservationSystemKind.allCases.filter { historyOwners[$0] != owners[$0] })
         for source in changed {
             if source == .community, let oldOwner = historyOwners[source] {
@@ -548,6 +698,7 @@ public final class ReservationManager {
         if !changed.isEmpty {
             staleReservationSources.formUnion(changed)
             let retained = historyBySource.values.flatMap(\.value)
+            scheduledBookings = retained.compactMap(AgendaEntry.reservation)
             myReservationsState = .loading(previous: historyBySource.isEmpty ? nil : MyReservationItem.ordered(retained),
                 lastUpdatedAt: historyBySource.values.map(\.savedAt).min())
         }
@@ -564,12 +715,17 @@ public final class ReservationManager {
         }
     }
 
-    public func refreshMyReservations() async {
+    public func refreshMyReservations() async { await refreshMyReservations(retryOnly: []) }
+
+    private func refreshMyReservations(retryOnly: Set<ReservationSystemKind>) async {
+        var retry = retryOnly
         alignHistoryOwners(reservationOwners())
         guard !isRefreshingReservations else { needsHistoryRefresh = true; return }
+        let revision = historyRevision
         isRefreshingReservations = true
-        defer { isRefreshingReservations = false }
+        defer { if revision == historyRevision { isRefreshingReservations = false } }
         repeat {
+            guard revision == historyRevision else { return }
             needsHistoryRefresh = false
             let owners = reservationOwners()
             alignHistoryOwners(owners)
@@ -580,7 +736,10 @@ public final class ReservationManager {
             var successful: Set<ReservationSystemKind> = []
             var invalidated: Set<ReservationSystemKind> = []
             let sources = ReservationSystemKind.allCases.filter { $0 != .community || owners[.community] != nil }
-            for source in sources {
+            let toRead = retry.isEmpty ? Set(sources) : retry
+            retry = []
+            for source in sources where toRead.contains(source) {
+                guard revision == historyRevision else { return }
                 do {
                     guard let owner = owners[source] else { throw ProviderError.authExpired("请先登录") }
                     let items: [MyReservationItem]
@@ -593,7 +752,9 @@ public final class ReservationManager {
                         }
                         items = try await fetchCommunityHistory(profile.id, profile.accounts)
                     }
+                    guard revision == historyRevision else { return }
                     guard reservationOwners()[source] == owner else { needsHistoryRefresh = true; continue }
+                    try MyReservationItem.checkHistoryOwner(items)
                     let now = Date()
                     historyBySource[source] = CachedEntry(savedAt: now, value: items)
                     if !owner.hasPrefix("mock-") {
@@ -601,6 +762,7 @@ public final class ReservationManager {
                     }
                     successful.insert(source)
                 } catch {
+                    guard revision == historyRevision else { return }
                     if source == .community, let failure = error as? CommunityHistoryService.Failure,
                        failure.invalidatesHistory, let owner = owners[source], reservationOwners()[source] == owner {
                         historyBySource[source] = nil
@@ -611,12 +773,15 @@ public final class ReservationManager {
                     errors.append((e?.kind ?? .serverError(code: nil), "\(source.rawValue)：\(e?.userMessage ?? error.localizedDescription)"))
                 }
             }
-            guard !Task.isCancelled else { return }
+            guard revision == historyRevision, !Task.isCancelled else { return }
             guard reservationOwners() == owners else { needsHistoryRefresh = true; continue }
             let combined = MyReservationItem.ordered(historyBySource.values.flatMap(\.value))
             let date = historyBySource.values.map(\.savedAt).min() ?? Date()
             let source: DataSourceKind = combined.contains(where: \.isMockData) ? .mock(label: "示例") : .live
-            staleReservationSources = Set(sources).subtracting(successful)
+            staleReservationSources = staleReservationSources.intersection(sources).subtracting(toRead)
+                .union(Set(sources).intersection(toRead).subtracting(successful))
+            scheduledBookings = combined.compactMap(AgendaEntry.reservation)
+            finder.reconcileReservations(items: combined.filter { successful.contains($0.system) })
             if let first = errors.first {
                 let message = errors.map(\.1).joined(separator: " · ")
                 if historyBySource.isEmpty { myReservationsState = .failed(kind: first.0, message: message, cached: nil, lastUpdatedAt: nil) }
@@ -626,7 +791,8 @@ public final class ReservationManager {
             }
             await notificationManager.syncReminders(for: combined, owners: owners,
                 authoritative: successful.union(invalidated).union(ReservationSystemKind.allCases.filter { owners[$0] == nil }),
-                enabled: settings.remindersEnabled)
+                enabled: settings.remindersEnabled, leadMinutes: settings.reminderLeadMinutes,
+                endReminderEnabled: settings.endReminderEnabled)
         } while needsHistoryRefresh
     }
 
@@ -647,7 +813,7 @@ public final class ReservationManager {
         await syncRemindersAfterPreferenceChange()
     }
 
-    private func syncRemindersAfterPreferenceChange() async {
+    func syncRemindersAfterPreferenceChange() async {
         let owners = reservationOwners()
         alignHistoryOwners(owners)
         // Keep notifications already scheduled for an unavailable source. A preference change
@@ -655,7 +821,8 @@ public final class ReservationManager {
         let verified: Set<ReservationSystemKind> = myReservationsState.isLoading ? [] :
             Set(historyBySource.keys).subtracting(staleReservationSources)
         await notificationManager.syncReminders(for: historyBySource.values.flatMap(\.value), owners: owners,
-            authoritative: verified, enabled: settings.remindersEnabled)
+            authoritative: verified, enabled: settings.remindersEnabled, leadMinutes: settings.reminderLeadMinutes,
+                endReminderEnabled: settings.endReminderEnabled)
     }
 
     func receiptKey(for request: LibraryBookingRequest) -> BookingReceiptKey {
@@ -794,11 +961,12 @@ public final class ReservationManager {
         guard !isSubmittingLibrary else { throw ProviderError.parseError("正在处理上一次请求") }
         if !isBookingProtected(key) {
             guard libraryCanSubmit, let snapshot = libraryState.payload,
-              Calendar.current.isDate(request.date, inSameDayAs: snapshot.date),
+              CommunityScheduleClock.calendar.isDate(request.date, inSameDayAs: snapshot.date),
               let cabin = snapshot.cabins.first(where: { Int($0.id) == request.devId }),
               (cabin.minimumParticipants ?? 1) <= 1,
               let a = LibrarySlotBuilder.parseHHMM(request.startTime), let b = LibrarySlotBuilder.parseHHMM(request.endTime),
               b - a >= cabin.minResvMinutes, b - a <= cabin.maxResvMinutes,
+              meetsDuration(start: request.startTime, end: request.endTime),
               cabin.slots.contains(where: { $0.status == .available &&
                   (LibrarySlotBuilder.parseHHMM($0.startTime) ?? 1441) <= a &&
                   (LibrarySlotBuilder.parseHHMM($0.endTime) ?? -1) >= b }) else {
@@ -879,13 +1047,13 @@ public final class ReservationManager {
         autoRefreshTask = nil
 
         let minutes = settings.autoRefreshMinutes
-        guard minutes >= 5 else { return }
+        guard minutes >= 5, settings.backgroundMode != .networkOnly else { return }
 
         autoRefreshTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(minutes * 60))
                 guard !Task.isCancelled, let self else { break }
-                await self.refreshAll()
+                await self.backgroundRefresh()
             }
         }
     }
@@ -896,7 +1064,11 @@ public final class ReservationManager {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(60))
                 guard !Task.isCancelled, let self else { break }
+                self.clockTick = Date()
                 self.evaluateStaleness()
+                if self.normalizeDates(), self.settings.backgroundMode == .full, self.settings.autoRefreshMinutes > 0 {
+                    await self.refreshAll()
+                }
             }
         }
     }
@@ -1097,6 +1269,7 @@ public final class ReservationManager {
     /// 图书馆 IC 的会话有闲置超时；每 8 分钟轻量心跳一次，能显著减少「用着用着就掉登录」。
     public func startSessionKeepAlive() {
         sessionKeepAliveTask?.cancel()
+        guard settings.backgroundMode == .full else { return }
         sessionKeepAliveTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(8 * 60))

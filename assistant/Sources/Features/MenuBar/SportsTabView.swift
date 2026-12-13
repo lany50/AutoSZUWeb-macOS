@@ -14,10 +14,11 @@ struct SportsTabView: View {
     private var snapshot: SportsScheduleSnapshot? { manager.sportsState.payload }
     private var dates: [Date] {
         let formatter = DateFormatter()
+        formatter.timeZone = CommunityScheduleClock.calendar.timeZone
         formatter.locale = Locale(identifier: "en_US_POSIX"); formatter.dateFormat = "yyyy-MM-dd"
         let official = snapshot?.availableDates.compactMap(formatter.date(from:)) ?? []
         if !official.isEmpty { return official }
-        return (0..<4).compactMap { Calendar.current.date(byAdding: .day, value: $0, to: Calendar.current.startOfDay(for: Date())) }
+        return (0..<4).compactMap { CommunityScheduleClock.calendar.date(byAdding: .day, value: $0, to: CommunityScheduleClock.calendar.startOfDay(for: Date())) }
     }
 
     var body: some View {
@@ -59,7 +60,7 @@ struct SportsTabView: View {
                                         Button {
                                             manager.sportsBrowsing.selectedID = slot.id
                                             if manager.settings.oneTapBookingEnabled, !NSEvent.modifierFlags.contains(.option),
-                                               slot.canDirectBook, manager.sportsCanSubmit { submit(slot) }
+                                               slot.canDirectBook, manager.sportsCanSubmit, manager.sportsConditionNote == nil, manager.conflict(for: slot) == nil { submit(slot) }
                                         } label: {
                                             HStack(spacing: 8) {
                                                 VStack(alignment: .leading, spacing: 3) {
@@ -84,7 +85,7 @@ struct SportsTabView: View {
                     else { BookingDetailPlaceholder(title: "选择场地后可查看费用、日期和时段。") }
                 }
                 if manager.settings.oneTapBookingEnabled {
-                    Text("一键预约已开启 · 按住 ⌥ 点场地可先查看详情").font(SZUTheme.supporting).foregroundStyle(SZUTheme.supportingText).padding(.horizontal, 16).padding(.vertical, 4)
+                    Text(manager.sportsConditionNote == nil ? "一键预约已开启 · 按住 ⌥ 点场地可先查看详情" : "学校调整了查询条件，请先查看详情再预约。").font(SZUTheme.supporting).foregroundStyle(SZUTheme.supportingText).padding(.horizontal, 16).padding(.vertical, 4)
                 }
                 Divider()
                 SZUFooterBar(updatedAt: manager.sportsState.lastUpdatedAt, isLoading: manager.sportsState.isLoading, onRefresh: reload)
@@ -140,6 +141,11 @@ struct SportsTabView: View {
                 }
             }
             balanceControl
+            let favorite = manager.sportsFavorite
+            let saved = manager.shortcuts.sports.contains(favorite)
+            Button { manager.shortcuts.toggle(favorite) } label: {
+                Label(saved ? "取消收藏" : "收藏条件", systemImage: saved ? "star.fill" : "star")
+            }.buttonStyle(.borderless).disabled(snapshot == nil || manager.isRefreshingSports)
         }
     }
 
@@ -215,6 +221,9 @@ struct SportsTabView: View {
             Text("\(slot.campus.displayName) · \(slot.venueName)").font(SZUTheme.reading)
             Text("\(slot.dateText)  \(slot.timeRange)").font(SZUTheme.itemTitle).monospacedDigit()
             Text("\(slot.bookingMode.displayName) · \(slot.priceText ?? "费用以官网为准")").font(SZUTheme.reading.weight(.medium))
+            if let warning = manager.conflict(for: slot) {
+                Label(warning, systemImage: "calendar.badge.exclamationmark").font(.callout).foregroundStyle(.orange)
+            }
             if slot.canDirectBook {
                 let key = manager.receiptKey(for: slot)
                 if manager.isBookingProtected(key), !manager.isSubmittingSports {

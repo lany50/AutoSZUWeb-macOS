@@ -19,6 +19,9 @@ enum MenuBarTab: String, CaseIterable, Identifiable {
     case campusNetwork = "校园网"
     // Raw values are persisted, and case order preserves the ⌘1–⌘5 shortcuts.
     case communitySpaces = "学生社区空间"
+    case finder = "找空位"
+    case agenda = "日程"
+    case shuttle = "荔园小巴"
     var id: Self { self }
     var symbol: String {
         switch self {
@@ -27,6 +30,9 @@ enum MenuBarTab: String, CaseIterable, Identifiable {
         case .myReservations: "calendar"
         case .campusNetwork: "wifi"
         case .communitySpaces: "building.2"
+        case .finder: "magnifyingglass"
+        case .agenda: "calendar.day.timeline.left"
+        case .shuttle: "bus.fill"
         }
     }
 }
@@ -37,9 +43,19 @@ final class AssistantSession {
     let manager: ReservationManager
     let network: CampusNetworkController
     let defaults: UserDefaults
-    var tab: MenuBarTab {
-        didSet { defaults.set(tab.rawValue, forKey: "workspace.lastTab") }
+    let shuttle: ShuttleStore
+    var workspaceVisible = false {
+        didSet { shuttle.setVisible(workspaceVisible && tab == .shuttle) }
     }
+    var tab: MenuBarTab {
+        didSet {
+            defaults.set(tab.rawValue, forKey: "workspace.lastTab")
+            if tab != .communitySpaces { communityRoute = nil }
+            shuttle.setVisible(workspaceVisible && tab == .shuttle)
+        }
+    }
+    var agendaRevision = 0
+    var communityRoute: CommunityRoute?
     private var startup: Task<Void, Never>?
     private(set) var ordersRouteRevision = 0
     private(set) var communityRefreshID = 0
@@ -48,8 +64,11 @@ final class AssistantSession {
     init(manager: ReservationManager, defaults: UserDefaults, network: CampusNetworkController) {
         self.manager = manager
         self.defaults = defaults
+        self.shuttle = ShuttleStore(defaults: defaults)
         self.network = network
         self.tab = defaults.string(forKey: "workspace.lastTab").flatMap(MenuBarTab.init(rawValue:)) ?? .library
+        if manager.settings.backgroundMode == .networkOnly { self.tab = .campusNetwork }
+        manager.workspace = self
     }
 
     func startOnce() async {
@@ -64,13 +83,30 @@ final class AssistantSession {
 
     func open(_ destination: MenuBarTab? = nil, rowID: String? = nil) {
         if let destination {
+            if destination == .agenda { agendaRevision += 1 }
             if destination == .myReservations {
                 focusedOrderRowID = rowID
                 ordersRouteRevision += 1
             }
             tab = destination
         }
+        manager.normalizeDates()
         PinnedWindowController.shared.present(session: self)
+        if manager.settings.backgroundMode == .energySaving { refreshIfNeeded() }
+    }
+
+    func refreshIfNeeded() {
+        guard manager.settings.backgroundMode != .networkOnly, !AppRuntime.isIsolated else { return }
+        func due(_ date: Date?) -> Bool { date.map { Date().timeIntervalSince($0) > 180 } ?? true }
+        switch tab {
+        case .library where due(manager.libraryState.lastUpdatedAt): Task { await manager.refreshLibrary() }
+        case .sports where due(manager.sportsState.lastUpdatedAt): Task { await manager.refreshSports() }
+        case .myReservations, .agenda:
+            if !manager.isRefreshingReservations && due(manager.myReservationsState.lastUpdatedAt) {
+                Task { await manager.refreshMyReservations() }
+            }
+        default: break
+        }
     }
 
     func refreshCurrentTab() {
@@ -81,7 +117,9 @@ final class AssistantSession {
                 async let venues: Void = manager.refreshSports()
                 async let orders: Void = manager.refreshMyReservations()
                 _ = await (venues, orders)
-            case .myReservations: await manager.refreshMyReservations()
+            case .myReservations, .agenda: await manager.refreshMyReservations()
+            case .finder: await manager.finder.search(manager: manager)
+            case .shuttle: if !shuttle.mapOpen { shuttle.refresh() }
             case .campusNetwork: network.refreshStatus()
             case .communitySpaces: communityRefreshID += 1
             }
@@ -113,6 +151,11 @@ struct AssistantSidebar: View {
 
     var body: some View {
         List(selection: Binding<MenuBarTab?>(get: { session.tab }, set: { if let tab = $0 { session.tab = tab } })) {
+            Section {
+                sidebarRow(.agenda)
+                sidebarRow(.finder)
+                sidebarRow(.shuttle)
+            } header: { Text("安排").font(SZUTheme.supporting.weight(.semibold)).foregroundStyle(sectionColor) }
             Section {
                 sidebarRow(.library)
                 sidebarRow(.sports)
@@ -153,6 +196,7 @@ struct AssistantWorkspace: View {
                     .frame(maxWidth: 500).padding()
                 }
             }
+            .task(id: session.tab) { session.refreshIfNeeded() }
             .onChange(of: manager.requestPaymentSelection) {
                 if manager.consumePaymentSelection() { session.open(.myReservations) }
             }
@@ -176,10 +220,14 @@ struct AssistantWorkspace: View {
                                   focusRowID: session.focusedOrderRowID)
                 .id(session.ordersRouteRevision)
         case .campusNetwork:
-            CampusNetworkTabView(network: session.network)
+            CampusNetworkTabView(network: session.network, auth: manager.authManager)
         case .communitySpaces:
-            CommunitySpacesView()
+            CommunitySpacesView(manager: manager, route: session.communityRoute)
+                .id(session.communityRoute?.id)
                 .environment(\.communityRefreshID, session.communityRefreshID)
+        case .finder: FinderView(session: session)
+        case .agenda: AgendaView(session: session)
+        case .shuttle: ShuttleView(store: session.shuttle)
         }
     }
 }
@@ -191,7 +239,18 @@ struct MenuBarPopoverView: View {
     @Environment(\.dismiss) private var dismiss
 
     private var manager: ReservationManager { session.manager }
-    private var next: MyReservationItem? { Self.nextReservation(in: manager.myReservationsState.payload ?? []) }
+    static func currentReservation(in items: [MyReservationItem], now: Date = .now) -> MyReservationItem? {
+        items.first { item in
+            guard [.upcoming, .active].contains(item.status), let start = item.startDate, let end = item.endDate else { return false }
+            return start <= now && now < end
+        }
+    }
+
+    static func countdown(in items: [MyReservationItem], now: Date) -> String? {
+        guard let start = nextReservation(in: items, now: now)?.startDate else { return nil }
+        let minutes = Int(ceil(start.timeIntervalSince(now) / 60))
+        return (1...30).contains(minutes) ? "\(minutes)分" : nil
+    }
 
     static func nextReservation(in items: [MyReservationItem], now: Date = Date()) -> MyReservationItem? {
         items.compactMap { item -> (Date, MyReservationItem)? in
@@ -202,11 +261,13 @@ struct MenuBarPopoverView: View {
         }.min { $0.0 < $1.0 }?.1
     }
 
-    private var nextSummary: String {
+    private func nextSummary(_ next: MyReservationItem?, now: Date) -> String {
         if let next {
             let suffix = manager.staleReservationSources.contains(next.system) ? " · 上次同步" : ""
-            return "\(next.dateText)  \(next.timeRange)" + suffix
+            let date = CommunityScheduleClock.dateLabel(next.dateText, now: now)
+            return "\(date)  \(next.timeRange)" + suffix
         }
+        if manager.settings.backgroundMode == .networkOnly { return "仅校园网 · 自动同步已暂停" }
         switch manager.myReservationsState {
         case .idle, .loading: return "正在同步预约…"
         case .failed: return "预约未能同步"
@@ -239,21 +300,52 @@ struct MenuBarPopoverView: View {
                     .keyboardShortcut(",", modifiers: .command)
             }
             Divider()
-            summaryButton("下一条预约", value: nextSummary, symbol: "calendar", destination: .myReservations,
-                          detail: next.map { [$0.title, $0.location].filter { !$0.isEmpty }.joined(separator: " · ") }, rowID: next?.rowID)
-                .keyboardShortcut("3", modifiers: .command)
-                .help("查看图书馆、体育场馆和已同步的社区预约")
-            summaryButton("待支付订单", value: manager.sportsPaymentSummary,
-                          symbol: "creditcard", destination: .myReservations)
+            TimelineView(.everyMinute) { context in
+                quickSchedule(now: context.date)
+            }
             summaryButton("校园网", value: networkSummary, symbol: "wifi", destination: .campusNetwork)
                 .keyboardShortcut("4", modifiers: .command)
             Divider()
             HStack {
+                shortcut(.finder, title: "找空位", key: "6")
+                shortcut(.agenda, title: "日程", key: "7")
+                if !manager.finder.favorites.isEmpty || !manager.shortcuts.sports.isEmpty {
+                    Menu("收藏") {
+                        ForEach(manager.finder.favorites) { item in
+                            Button(item.name) { dismiss(); manager.finder.applyFavorite(item.id); session.open(.finder) }
+                        }
+                        ForEach(manager.shortcuts.sports) { item in
+                            Button(item.name) { dismiss(); session.showSports(item) }
+                        }
+                        Divider()
+                        Menu("删除收藏") {
+                            ForEach(manager.finder.favorites) { item in
+                                Button(item.name, role: .destructive) { manager.finder.deleteFavorite(item.id) }
+                            }
+                            ForEach(manager.shortcuts.sports) { item in
+                                Button(item.name, role: .destructive) {
+                                    if manager.shortcuts.sports.contains(item) { manager.shortcuts.toggle(item) }
+                                }
+                            }
+                        }
+                    }.fixedSize()
+                }
+            }
+            HStack {
                 shortcut(.library, title: "约图书馆", key: "1")
                 shortcut(.sports, title: "约体育场馆", key: "2")
             }
-            shortcut(.communitySpaces, title: "约学生社区空间", key: "5")
-                .help("查看琴房、网络面试间、共享会议室和心晴小屋（⌘5）")
+            HStack {
+                shortcut(.communitySpaces, title: "约学生社区空间", key: "5")
+                    .help("查看琴房、网络面试间、共享会议室和心晴小屋（⌘5）")
+                shortcut(.shuttle, title: "荔园小巴", key: "8")
+            }
+            if session.shuttle.waiting || session.shuttle.alert != nil {
+                let bus = session.shuttle.candidates.first
+                let text = bus.map { "\($0.vehicle.name) · \($0.distanceText)" } ?? session.shuttle.emptyText
+                summaryButton(session.shuttle.routeText, value: session.shuttle.alert ?? text,
+                              symbol: "bus.fill", destination: .shuttle, detail: session.shuttle.directionText)
+            }
             Button {
                 dismiss(); session.open()
             } label: {
@@ -268,14 +360,44 @@ struct MenuBarPopoverView: View {
         .accessibilityIdentifier("quickLook")
         .task {
             await session.startOnce()
-            if let last = manager.myReservationsState.lastUpdatedAt, Date().timeIntervalSince(last) > 180 {
+            if manager.settings.backgroundMode != .networkOnly, !manager.isRefreshingReservations,
+               (manager.myReservationsState.lastUpdatedAt.map({ Date().timeIntervalSince($0) > 180 }) ?? true) {
                 await manager.refreshMyReservations()
             }
         }
     }
 
+    private func quickSchedule(now: Date) -> some View {
+        let items = manager.myReservationsState.payload ?? []
+        let next = Self.nextReservation(in: items, now: now)
+        let pending = manager.unpaidSportsOrders.first
+        return VStack(alignment: .leading, spacing: 13) {
+            if let current = Self.currentReservation(in: items, now: now),
+               let start = current.startDate, let end = current.endDate {
+                let left = Int(ceil(end.timeIntervalSince(now) / 60))
+                let suffix = manager.staleReservationSources.contains(current.system) ? " · 上次同步" : ""
+                summaryButton("进行中 · 还剩 \(left) 分钟" + suffix, value: current.title, symbol: "clock.fill",
+                              destination: .myReservations, detail: current.timeRange + " · " + current.location,
+                              rowID: current.rowID)
+                ProgressView(value: now.timeIntervalSince(start) / end.timeIntervalSince(start)).controlSize(.small)
+            }
+            summaryButton("下一条预约", value: nextSummary(next, now: now), symbol: "calendar", destination: .myReservations,
+                          detail: next.map { [$0.title, $0.location].filter { !$0.isEmpty }.joined(separator: " · ") }, rowID: next?.rowID)
+                .keyboardShortcut("3", modifiers: .command)
+            if let course = manager.agenda.courses.first(where: { $0.end > now && CommunityScheduleClock.calendar.isDate($0.start, inSameDayAs: now) }) {
+                summaryButton(course.start <= now ? "正在上课" : "下一节课", value: course.title, symbol: "book.closed",
+                              destination: .agenda, detail: course.times + " " + course.location)
+            }
+            summaryButton("待支付订单", value: manager.sportsPaymentSummary,
+                          symbol: "creditcard", destination: .myReservations,
+                          detail: pending.map { [$0.title, $0.priceText, $0.paymentAge(at: now)].compactMap { $0 }.joined(separator: " · ") },
+                          rowID: pending?.rowID)
+        }
+    }
+
     private var networkSummary: String {
-        session.network.statusTitle
+        let state = session.network.snapshot
+        return session.network.statusTitle + (state.state.isOnline && state.latencyMs >= 0 ? " · \(state.latencyMs) ms" : "")
     }
 
     private func summaryButton(_ label: String, value: String, symbol: String, destination: MenuBarTab, detail: String? = nil, rowID: String? = nil) -> some View {

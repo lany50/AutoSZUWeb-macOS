@@ -9,8 +9,12 @@ struct CommunitySpaceTimesView: View {
     #if DEBUG
     @State private var installedPreviewSelection = false
     #endif
-    init(venue: CommunityVenue, onBook: (@MainActor (CommunityVenue, String, [CommunityVenueSlot]) -> Void)? = nil) {
+    private let manager: ReservationManager?
+    @State private var pendingRoute: CommunityRoute?
+    init(venue: CommunityVenue, manager: ReservationManager? = nil, route: CommunityRoute? = nil, onBook: (@MainActor (CommunityVenue, String, [CommunityVenueSlot]) -> Void)? = nil) {
         self.venue = venue
+        self.manager = manager
+        _pendingRoute = State(initialValue: route)
         self.onBook = onBook
         _drafts = State(initialValue: CommunitySlotDrafts(venueID: venue.id))
     }
@@ -233,6 +237,18 @@ struct CommunitySpaceTimesView: View {
     }
 
     private func reconcile(_ days: [CommunityVenueDay], now: Date) {
+        if let requested = pendingRoute {
+            pendingRoute = nil
+            chosenDate = requested.day.date
+            if let day = days.first(where: { $0.date == requested.day.date }),
+               venue.id == requested.venue.id, venue.name == requested.venue.name,
+               !requested.slots.isEmpty, requested.slots.count <= venue.dailySlotLimit,
+               requested.slots.allSatisfy({ day.slots.contains($0) && $0.canBook(for: venue, at: now) }) {
+                for slot in requested.slots { _ = drafts.toggle(slot, day: day, venue: venue, now: now) }
+            } else {
+                selectionMessage = "所选时段已变化，请重新选择。"
+            }
+        }
         let removed = drafts.reconcile(days: days, venue: venue, now: now)
         if removed > 0 { selectionMessage = "学校可约情况已变，已移除 \(removed) 段。请核对剩余选择。" }
     }
@@ -241,6 +257,9 @@ struct CommunitySpaceTimesView: View {
         let chosen = drafts.selected(on: day.date)
         let labels = chosen.map(\.label).joined(separator: "、")
         return VStack(alignment: .leading, spacing: 6) {
+            if let conflict = chosen.compactMap({ manager?.scheduleConflict(start: $0.startsAt, end: $0.startsAt.addingTimeInterval(1800)) }).first {
+                Label(conflict, systemImage: "calendar.badge.exclamationmark").font(.callout).foregroundStyle(.orange)
+            }
             if let selectionMessage {
                 Label(selectionMessage, systemImage: "info.circle").font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

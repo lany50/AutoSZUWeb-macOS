@@ -12,6 +12,7 @@ final class SettingsNavigation {
 /// Native macOS settings window (`⌘,`), replacing the cramped in-popover settings tab.
 struct SettingsWindowView: View {
     @Bindable var manager: ReservationManager
+    private var preferences: SettingsStore { manager.settings }
     @Bindable private var navigation = SettingsNavigation.shared
 
     @State private var campusCardInput = ""
@@ -20,6 +21,8 @@ struct SettingsWindowView: View {
     @State private var didLoadSaved = false
     @State private var isProbingNetwork = false
     @State private var notificationStatus: String?
+    @State private var desktopVisible = false
+    @State private var hotkeyError = false
     @State private var paymentPasswordInput = ""
     @State private var paymentPasswordStatus: String?
     @State private var showClearConfirm = false
@@ -139,7 +142,7 @@ struct SettingsWindowView: View {
         } header: {
             Text("账号与自动登录")
         } footer: {
-            Text("登录信息加密保存在这台 Mac，用于登录学校服务。")
+            Text("登录信息加密保存在这台 Mac。校园网密码单独保存，更换统一密码后请到「校园网」核对并更新。")
         }
     }
 
@@ -216,6 +219,20 @@ struct SettingsWindowView: View {
                 Text("180 分钟").tag(180)
             }
 
+            Toggle("图书馆必须满足完整默认时长", isOn: Bindable(preferences).requireFullDuration)
+            Toggle("开始前 30 分钟在菜单栏显示倒计时", isOn: Bindable(preferences).showCountdown)
+            Toggle("桌面显示今日课程、预约和校园网", isOn: Binding(get: { desktopVisible }, set: { enabled in
+                guard let session = manager.workspace, !AppRuntime.isIsolated else { return }
+                desktopVisible = enabled
+                session.defaults.set(enabled, forKey: DesktopAgenda.preferenceKey)
+                DesktopAgenda.shared.setVisible(enabled, session: session)
+            })).disabled(AppRuntime.isIsolated)
+            Toggle("全局快捷键 ⌥⌘F 打开找空位", isOn: Binding(get: { manager.settings.finderHotkey }, set: { enabled in
+                let success = AssistantShortcuts.shared.configureHotkey(enabled: enabled)
+                hotkeyError = !success
+                manager.settings.finderHotkey = success && enabled
+            })).disabled(AppRuntime.isIsolated)
+            if hotkeyError { Text("快捷键可能已被占用，请检查其他应用的快捷键。").foregroundStyle(.orange) }
             Picker("默认校区", selection: Binding(
                 get: { manager.settings.defaultCampus },
                 set: { campus in
@@ -223,7 +240,7 @@ struct SettingsWindowView: View {
                     manager.selectedLibraryCampus = campus
                     manager.selectedSportsCampus = campus
                     manager.selectedLibraryCategoryId = nil
-                    Task { await manager.refreshAll() }
+                    if manager.settings.backgroundMode == .full { Task { await manager.refreshAll() } }
                 }
             )) {
                 ForEach(Campus.allCases) { campus in
@@ -244,7 +261,7 @@ struct SettingsWindowView: View {
                 get: { manager.settings.useOffCampusLibraryProxy },
                 set: { value in
                     manager.settings.useOffCampusLibraryProxy = value
-                    Task { await manager.refreshLibrary() }
+                    if manager.settings.backgroundMode == .full { Task { await manager.refreshLibrary() } }
                 }
             ))
         }
@@ -252,8 +269,23 @@ struct SettingsWindowView: View {
 
     // MARK: - 刷新
 
+    private var backgroundDescription: String {
+        switch manager.settings.backgroundMode {
+        case .full: "定时更新余量和订单，维持图书馆会话，检查已订阅的空位。"
+        case .energySaving: "后台只同步订单和到场提醒，打开预约页面时查询余量。空位轮询暂停。"
+        case .networkOnly: "暂停预约后台请求。已安排的通知仍可能送达，变更请手动核对。"
+        }
+    }
+
     private var refreshSection: some View {
         Section("刷新与提醒") {
+            Picker("后台运行", selection: Binding(get: { manager.settings.backgroundMode }, set: { mode in
+                manager.settings.backgroundMode = mode
+                Task { await manager.configureBackground() }
+            })) {
+                ForEach(BackgroundMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }.pickerStyle(.segmented)
+            Text(backgroundDescription).font(.callout).foregroundStyle(.secondary)
             Picker("自动刷新", selection: Binding(
                 get: { manager.settings.autoRefreshMinutes },
                 set: { value in
@@ -266,10 +298,10 @@ struct SettingsWindowView: View {
                 Text("每 10 分钟").tag(10)
                 Text("每 15 分钟").tag(15)
                 Text("每 30 分钟").tag(30)
-            }
+            }.disabled(manager.settings.backgroundMode == .networkOnly)
 
             HStack {
-                Toggle("已同步的预约开始前 15 分钟提醒", isOn: Binding(
+                Toggle("预约开始前提醒", isOn: Binding(
                     get: { manager.settings.remindersEnabled },
                     set: { enabled in
                         Task { await manager.setRemindersEnabled(enabled) }
@@ -278,13 +310,21 @@ struct SettingsWindowView: View {
                 Spacer()
                 Button("发送测试通知") {
                     Task {
-                        let ok = await manager.notificationManager.sendTestNotification()
+                        let ok = await manager.notificationManager.sendTestNotification(leadMinutes: manager.settings.reminderLeadMinutes)
                         notificationStatus = ok ? "已发送" : "请在系统设置中允许通知"
                     }
                 }
                 .controlSize(.small)
             }
 
+            if manager.settings.remindersEnabled {
+                Picker("提前通知", selection: Bindable(preferences).reminderLeadMinutes) {
+                    ForEach([5, 15, 30], id: \.self) { Text("\($0) 分钟").tag($0) }
+                }.onChange(of: manager.settings.reminderLeadMinutes) { Task { await manager.syncRemindersAfterPreferenceChange() } }
+                Toggle("结束前 10 分钟提醒", isOn: Bindable(preferences).endReminderEnabled)
+                    .onChange(of: manager.settings.endReminderEnabled) { Task { await manager.syncRemindersAfterPreferenceChange() } }
+                if let message = manager.notificationManager.issueMessage { Text(message).font(.callout).foregroundStyle(.orange) }
+            }
             if let notificationStatus {
                 Text(notificationStatus).font(.caption).foregroundStyle(.secondary)
             }
@@ -361,17 +401,19 @@ struct SettingsWindowView: View {
             HStack {
                 Text("深大助手")
                 Spacer()
-                Text("v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0")")
+                Text("v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "—")（构建 \(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "—")）")
                     .foregroundStyle(.secondary)
                 Button("退出应用") { NSApplication.shared.terminate(nil) }
                     .controlSize(.small)
             }
+            LabeledContent("校园网内核", value: manager.workspace?.network.displayEngineVersion ?? "未启用")
         }
     }
 
     private func loadSavedCredentials() {
         guard !didLoadSaved else { return }
         didLoadSaved = true
+        desktopVisible = preferences.preferencesDefaults.bool(forKey: DesktopAgenda.preferenceKey)
         if let saved = manager.authManager.readCredentials() {
             campusCardInput = saved.campusCardNumber
             studentIdInput = saved.studentId

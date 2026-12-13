@@ -17,7 +17,7 @@ namespace WiFiRecovery
 
     namespace Detail
     {
-        enum class Link { Original, Detached, Settling, OtherOrUnknown, PowerOff };
+        enum class Link { Original, Detached, Settling, OtherOrUnknown, PowerOff, Other };
         // Backend calls are synchronous. Check external cancellation right up to
         // detachment. The link change we cause ourselves cancels the old monitor
         // generation, so after this point use actual Wi-Fi state for restoration.
@@ -57,4 +57,9 @@ namespace WiFiRecovery
                 (end == Link::Detached ? Result::Failed : Result::Changed);
         }
     }
+    // Reads the Wi-Fi association even before an IP address is assigned. Other and
+    // PowerOff are positive observations. Missing identity is never a switch.
+    // An empty interface is resolved only when CoreWLAN reports exactly one.
+    Detail::Link CurrentLink(const std::string& originalInterface);
+
 }

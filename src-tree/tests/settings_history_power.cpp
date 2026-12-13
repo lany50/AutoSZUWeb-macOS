@@ -1,4 +1,5 @@
 #include "settings.h"
+#include "config_revision.h"
 #include "config.h"
 #include "json_store.h"
 #include "event_history.h"
@@ -71,6 +72,42 @@ int main(int argc, char* argv[])
     prefs.stableInterval = 15;
     Check(!Settings::Save(path,"","","",prefs,error), "invalid monitor interval cannot be stored");
     const auto counterPath = root / "counter.json";
+    {
+        const auto pair = root / "campus.json";
+        using State = Settings::CampusPassword;
+        const auto verify = [&](const std::string& card, const std::string& secret, bool apply) {
+            return Settings::CheckCampusPassword(pair, card, secret, apply);
+        };
+        const std::string card = "123456", next = " A %2B+=测试 ";
+        Check(verify(card, next, true) == State::Unavailable && !fs::exists(pair),
+              "sync cannot create a new account or silently enable network authentication");
+        Settings::Preferences disabled;
+        disabled.autoAuth = false;
+        disabled.stableInterval = 120;
+        Check(Settings::Save(pair, card, pass, pass, disabled, error), "prepare a different saved network password");
+        JsonStore::Update(pair, false, [](auto& config, std::string&) { config["Custom"] = 18; return true; }, error);
+        nlohmann::json before, after;
+        JsonStore::Read(pair, before);
+        const auto bytes = Bytes(pair);
+        const Settings::FileRevision loginRevision(pair);
+        Check(verify("993456", next, true) == State::DifferentCard && verify("", next, true) == State::Unavailable &&
+            verify(card, "", true) == State::Unavailable && verify(card,"x\ny",true) == State::Unavailable &&
+            verify(card, std::string(513,'x'), true) == State::Unavailable && Bytes(pair) == bytes,
+            "matching final digits and malformed inputs cannot replace a network password");
+        Check(verify(card,next,false) == State::Differs && verify(card,pass,false) == State::Matches &&
+            verify(card,pass,true) == State::Matches && Bytes(pair) == bytes && loginRevision.Matches(pair),
+            "compare is local and read-only, identical sync preserves the rejection guard");
+        Check(verify(card,next,true) == State::Updated && verify(card,next,false) == State::Matches &&
+            verify(card,pass,false) == State::Differs && JsonStore::Read(pair,after) &&
+            before["Password"] != after["Password"] && DecryptStr(after["Password"]) == next &&
+            Bytes(pair).find(next) == std::string::npos && !loginRevision.Matches(pair),
+            "a confirmed encrypted update invalidates pending attempts with the previous password");
+        before.erase("Password"); after.erase("Password");
+        Check(before == after, "card ciphertext, auto-auth, unknown settings and interval survive the sync");
+        JsonStore::Update(pair, false, [](auto& config, std::string&) { config["Password"]="damaged"; return true; }, error);
+        const auto damaged = Bytes(pair);
+        Check(verify(card,next,true) == State::Unavailable && Bytes(pair) == damaged, "unreadable secrets are never overwritten");
+    }
     auto increment = [&] {
         for (int i=0;i<20;++i)
         {

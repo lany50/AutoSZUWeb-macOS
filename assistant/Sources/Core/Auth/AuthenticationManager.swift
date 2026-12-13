@@ -81,6 +81,9 @@ public final class AuthenticationManager {
     public private(set) var libraryAuthStatus: SessionAuthStatus = .notSignedIn
     public private(set) var sportsAuthStatus: SessionAuthStatus = .notSignedIn
     public private(set) var hasSavedCredentials: Bool = false
+    /// An in-memory revision lets an open campus tab discard an old comparison
+    /// even when the same campus card is saved with a different password.
+    private(set) var credentialRevision: UInt64 = 0
     /// Which local store currently holds the saved password (shown in Settings).
     public private(set) var credentialBackend: CredentialBackend = .none
     /// Human-readable explanation when credential storage or retrieval degraded.
@@ -151,6 +154,7 @@ public final class AuthenticationManager {
         credentialIssue = nil
         defaults.set(true, forKey: Self.hasCredentialsFlagKey)
         hasSavedCredentials = true
+        credentialRevision &+= 1
     }
 
     public func readCredentials() -> StoredCampusCredentials? {
@@ -176,6 +180,7 @@ public final class AuthenticationManager {
     }
 
     public func clearCredentials() {
+        credentialRevision &+= 1
         CommunityPortal.invalidate(defaults: defaults)
         secrets.setValue(nil, for: Self.storedCredentialsAccount)
         defaults.set(false, forKey: Self.hasCredentialsFlagKey)
