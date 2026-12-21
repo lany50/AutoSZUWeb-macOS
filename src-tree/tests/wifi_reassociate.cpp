@@ -63,5 +63,15 @@ int main()
     Fake failed; failed.ok = false;
     check(Perform(failed,{}) == R::Failed && failed.restores == 1 && failed.detaches == 1,
           "both join attempts failed without a loop");
+    using WiFiRecovery::Detail::SavedSSIDInPreferredList;
+    check(SavedSSIDInPreferredList("Preferred networks on en0:\n\tSZU_WLAN\n\tOther\n", "SZU_WLAN"),
+          "exact tab-indented saved SSID matches");
+    check(SavedSSIDInPreferredList("Preferred networks on en0:\r\n\tOther\r\n\tSZU_WLAN\r\n", "SZU_WLAN"),
+          "CRLF preferred list matches exact SSID");
+    check(!SavedSSIDInPreferredList("Preferred networks on en0 (SZU_WLAN):\n\tOther\n", "SZU_WLAN"),
+          "header line is ignored");
+    check(!SavedSSIDInPreferredList("Preferred networks on en0:\n\tSZU_WLAN_5G\n\tSZU_WLAN \n", "SZU_WLAN"),
+          "prefix or trailing-space SSID never false-matches");
+    check(!SavedSSIDInPreferredList("", "SZU_WLAN"), "empty preferred list returns false");
     std::cout << "Wi-Fi reassociation decisions passed (synthetic backend only)\n";
 }

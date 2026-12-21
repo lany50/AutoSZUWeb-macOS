@@ -9,6 +9,7 @@
 #include <csignal>
 #include <fcntl.h>
 #include <optional>
+#include <poll.h>
 #include <spawn.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -86,12 +87,137 @@ namespace WiFiRecovery
             return result;
         }
 
+        bool VisibleSSID(NSString* name)
+        {
+            return name.length && ![name isEqualToString:@"<redacted>"] &&
+                ![name isEqualToString:@"<private>"];
+        }
+
+        // On macOS without Location permission, airportd redacts SSIDs from
+        // CWNetworkProfile entries for non-Apple processes, while keeping
+        // security types intact. networksetup (Apple-signed) can still read
+        // the saved SSID list directly. Run it bounded and match exact lines.
+        bool SavedViaNetworkSetup(NSString* dev)
+        {
+            if (!dev.length || access("/usr/sbin/networksetup", X_OK) != 0) return false;
+            int pipefd[2] = {-1, -1};
+            if (pipe(pipefd) != 0) return false;
+            fcntl(pipefd[0], F_SETFD, FD_CLOEXEC);
+            fcntl(pipefd[1], F_SETFD, FD_CLOEXEC);
+            fcntl(pipefd[0], F_SETFL, O_NONBLOCK);
+            const char* program = "/usr/sbin/networksetup";
+            char* const args[] = {const_cast<char*>(program),
+                const_cast<char*>("-listpreferredwirelessnetworks"),
+                const_cast<char*>([dev UTF8String]), nullptr};
+            char* const env[] = {const_cast<char*>("PATH=/usr/bin:/bin:/usr/sbin:/sbin"), nullptr};
+            posix_spawnattr_t attr;
+            if (posix_spawnattr_init(&attr))
+            {
+                close(pipefd[0]);
+                close(pipefd[1]);
+                return false;
+            }
+            posix_spawn_file_actions_t actions;
+            if (posix_spawn_file_actions_init(&actions))
+            {
+                posix_spawnattr_destroy(&attr);
+                close(pipefd[0]);
+                close(pipefd[1]);
+                return false;
+            }
+            pid_t child = -1;
+            const bool launched =
+                posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT) == 0 &&
+                posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0 &&
+                posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO) == 0 &&
+                posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) == 0 &&
+                posix_spawn(&child, program, &actions, &attr, args, env) == 0;
+            posix_spawn_file_actions_destroy(&actions);
+            posix_spawnattr_destroy(&attr);
+            close(pipefd[1]);
+            if (!launched)
+            {
+                close(pipefd[0]);
+                return false;
+            }
+            std::string output;
+            constexpr size_t MaxBytes = 64 * 1024;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            bool eof = false;
+            bool overflow = false;
+            char buf[4096];
+            while (!eof && !overflow)
+            {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) break;
+                const auto remainMs = std::max<int>(1, static_cast<int>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count()));
+                struct pollfd pfd { pipefd[0], POLLIN, 0 };
+                const int pr = poll(&pfd, 1, std::min(remainMs, 100));
+                if (pr > 0)
+                {
+                    for (;;)
+                    {
+                        const ssize_t n = read(pipefd[0], buf, sizeof(buf));
+                        if (n > 0)
+                        {
+                            if (output.size() + static_cast<size_t>(n) > MaxBytes)
+                            {
+                                overflow = true;
+                                break;
+                            }
+                            output.append(buf, static_cast<size_t>(n));
+                        }
+                        else if (n == 0)
+                        {
+                            eof = true;
+                            break;
+                        }
+                        else if (errno == EINTR) continue;
+                        else break;
+                    }
+                }
+                else if (pr < 0 && errno != EINTR) break;
+            }
+            close(pipefd[0]);
+            int status = 0;
+            bool exited = false;
+            while (std::chrono::steady_clock::now() < deadline)
+            {
+                const pid_t p = waitpid(child, &status, WNOHANG);
+                if (p == child) { exited = true; break; }
+                if (p < 0 && errno != EINTR) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            if (!exited)
+            {
+                kill(child, SIGKILL);
+                while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+                return false;
+            }
+            if (overflow || !eof || !WIFEXITED(status) || WEXITSTATUS(status) != 0) return false;
+            return Detail::SavedSSIDInPreferredList(output, [CampusSSID UTF8String]);
+        }
+
         bool Saved(CWInterface* iface)
         {
-            for (CWNetworkProfile* p in [[iface configuration] networkProfiles])
-                if ([[p ssid] isEqualToString:CampusSSID] && [p security] == kCWSecurityNone)
-                    return true;
-            return false;
+            NSOrderedSet<CWNetworkProfile*>* profiles = [[iface configuration] networkProfiles];
+            if (!profiles) return false;
+            bool sawRedactedOpen = false;
+            for (CWNetworkProfile* p in profiles)
+            {
+                NSString* name = [p ssid];
+                if (VisibleSSID(name))
+                {
+                    if ([name isEqualToString:CampusSSID])
+                        return [p security] == kCWSecurityNone;
+                }
+                else if ([p security] == kCWSecurityNone)
+                {
+                    sawRedactedOpen = true;
+                }
+            }
+            return sawRedactedOpen && SavedViaNetworkSetup([iface interfaceName]);
         }
 
         // Called with a verified CoreWLAN interface. Keep ambiguous observations

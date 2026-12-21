@@ -18,6 +18,27 @@ namespace WiFiRecovery
     namespace Detail
     {
         enum class Link { Original, Detached, Settling, OtherOrUnknown, PowerOff, Other };
+        inline bool SavedSSIDInPreferredList(const std::string& output, const std::string& ssid)
+        {
+            if (ssid.empty()) return false;
+            size_t pos = output.find('\n');
+            if (pos == std::string::npos) return false; // skip header line
+            ++pos;
+            while (pos < output.size())
+            {
+                size_t end = output.find('\n', pos);
+                if (end == std::string::npos) end = output.size();
+                size_t lineStart = pos;
+                size_t lineEnd = end;
+                if (lineEnd > lineStart && output[lineEnd - 1] == '\r') --lineEnd;
+                if (lineStart < lineEnd && output[lineStart] == '\t') ++lineStart;
+                if (lineEnd - lineStart == ssid.size() &&
+                    output.compare(lineStart, ssid.size(), ssid) == 0)
+                    return true;
+                pos = (end < output.size()) ? end + 1 : output.size();
+            }
+            return false;
+        }
         // Backend calls are synchronous. Check external cancellation right up to
         // detachment. The link change we cause ourselves cancels the old monitor
         // generation, so after this point use actual Wi-Fi state for restoration.
