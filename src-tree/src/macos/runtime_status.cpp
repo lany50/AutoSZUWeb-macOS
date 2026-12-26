@@ -46,6 +46,7 @@ namespace
         data["state"] = StateKey(snapshot.state);
         data["state_text"] = Status::StateText(snapshot.state);
         data["detail"] = snapshot.detail;
+        data["check_system_path"] = snapshot.checkSystemPath;
         data["network_label"] = snapshot.networkLabel;
         data["ip"] = snapshot.currentIp;
         data["latency_ms"] = snapshot.latencyMs;

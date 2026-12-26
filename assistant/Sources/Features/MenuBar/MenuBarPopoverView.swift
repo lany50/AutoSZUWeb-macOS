@@ -396,7 +396,7 @@ struct MenuBarPopoverView: View {
     }
 
     private var networkSummary: String {
-        let state = session.network.snapshot
+        let state = session.network.displaySnapshot
         return session.network.statusTitle + (state.state.isOnline && state.latencyMs >= 0 ? " · \(state.latencyMs) ms" : "")
     }
 

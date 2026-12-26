@@ -4,7 +4,11 @@
 
 **[下载最新正式版](https://github.com/lany50/AutoSZUWeb-macOS/releases/latest)**　·　[从独立校园网工具迁移](assistant/docs/MIGRATION.md)　·　[查看所有版本](https://github.com/lany50/AutoSZUWeb-macOS/releases)
 
-[v3.1.1 发布说明](docs/releases/3.1.1.md) · [下载 v3.1.1 安装包（DMG）](https://github.com/lany50/AutoSZUWeb-macOS/releases/download/v3.1.1/SZUAssistant-3.1.1-macOS-arm64.dmg)。已安装 2.x 的用户可在助手中点「检查更新」。
+[v3.1.3 发布说明](docs/releases/3.1.3.md) · [下载 v3.1.3 安装包（DMG）](https://github.com/lany50/AutoSZUWeb-macOS/releases/download/v3.1.3/SZUAssistant-3.1.3-macOS-arm64.dmg)。已安装 2.x 或 3.x 的用户可在助手中点「检查更新」。
+
+## 3.1.3 的改动
+
+修复校徽在系统代理可上网时误报异常的问题。连接热点等其他网络时，助手会分别显示校园网识别结果和上网状态。
 
 ## 3.1.1 的改动
 

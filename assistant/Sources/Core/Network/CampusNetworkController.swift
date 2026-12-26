@@ -66,6 +66,37 @@ public final class CampusNetworkController {
     // MARK: - 对 UI 暴露的状态
 
     public private(set) var snapshot = CampusNetworkSnapshot()
+    // A system-path result is display-only. Keep the engine heartbeat intact
+    // for authentication decisions, diagnostics and wake measurements.
+    private var systemOnline = false
+    @ObservationIgnored private var systemCheck: Task<Void, Never>?
+
+    var displaySnapshot: CampusNetworkSnapshot {
+        snapshot.forDisplay(systemOnline: systemOnline)
+    }
+
+    private func resetSystemCheck() {
+        systemCheck?.cancel()
+        systemCheck = nil
+        systemOnline = false
+    }
+
+    private func updateSystemCheck(_ next: CampusNetworkSnapshot) {
+        if !next.needsSystemCheck || next.ip != snapshot.ip || next.pid != snapshot.pid ||
+            next.networkLabel != snapshot.networkLabel || next.state != snapshot.state {
+            resetSystemCheck()
+        }
+        guard next.needsSystemCheck, systemCheck == nil else { return }
+        systemCheck = Task { [weak self] in
+            while !Task.isCancelled {
+                let reachable = await SystemInternetCheck.run()
+                guard !Task.isCancelled, self != nil else { return }
+                self?.systemOnline = reachable
+                try? await Task.sleep(for: .seconds(30))
+            }
+        }
+    }
+
     public private(set) var isEngineRunning = false
     public private(set) var engineVersion = ""
     public var displayEngineVersion: String {
@@ -118,8 +149,7 @@ public final class CampusNetworkController {
             guard isEngineRunning else { return "内核未运行" }
             // A reachable campus portal can coexist with an unauthenticated session.
             // The state key "online" describes internet access.
-            if snapshot.state == .online { return "外网可用" }
-            return snapshot.state.displayName
+            return displaySnapshot.connectionTitle
         }
     }
 
@@ -143,7 +173,7 @@ public final class CampusNetworkController {
     static func isolated() -> CampusNetworkController {
         let model = CampusNetworkController(isFixture: true)
         model.snapshot.state = .online
-        model.snapshot.networkLabel = "校园网（演示）"
+        model.snapshot.networkLabel = "深大教学区 SRun"
         model.snapshot.updatedAt = Date()
         model.snapshot.latencyMs = 26
         model.ownership = .managed
@@ -210,6 +240,7 @@ public final class CampusNetworkController {
         powerObservers = [
             center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
+                    self?.resetSystemCheck()
                     self?.beforeSleep = self?.snapshot
                     self?.wakeMeasurement = nil
                 }
@@ -293,6 +324,7 @@ public final class CampusNetworkController {
         wakeMeasurement = nil
         beforeSleep = nil
         wantsEngine = false
+        resetSystemCheck()
         pollTask?.cancel()
         pollTask = nil
         if let process = resident, process.isRunning {
@@ -377,6 +409,7 @@ public final class CampusNetworkController {
         guard !isFixture, !AppRuntime.isIsolated else { return }
         guard let resident, resident.isRunning else {
             wakeMeasurement = nil
+            resetSystemCheck()
             if isEngineRunning { isEngineRunning = false }
             if snapshot != CampusNetworkSnapshot() { snapshot = CampusNetworkSnapshot() }
             if !engineVersion.isEmpty { engineVersion = "" }
@@ -388,6 +421,7 @@ public final class CampusNetworkController {
             if case let .finished(sample) = result { wakeHistory.append(sample) }
             wakeMeasurement = nil
         }
+        updateSystemCheck(next)
         if next != snapshot { snapshot = next }
         if lastManualCheck?.isSuperseded(by: next, at: Date()) == true { lastManualCheck = nil }
         if next.version != engineVersion { engineVersion = next.version }
@@ -707,5 +741,37 @@ public final class CampusNetworkController {
             lines.append("代理接管默认路由：\(tunnel ? "是" : "否")")
         }
         return lines
+    }
+}
+
+private final class SystemInternetCheck: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
+    static func run() async -> Bool {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.timeoutIntervalForResource = 9
+        let session = URLSession(configuration: config, delegate: SystemInternetCheck(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        return await withTaskGroup(of: Bool.self) { group in
+            for host in ["wifi.vivo.com.cn", "connectivitycheck.platform.hicloud.com"] {
+                group.addTask {
+                    guard let url = URL(string: "https://" + host + "/generate_204"),
+                          let (_, response) = try? await session.data(from: url),
+                          let http = response as? HTTPURLResponse else { return false }
+                    return http.statusCode == 204 && http.url == url
+                }
+            }
+            for await success in group where success {
+                group.cancelAll()
+                return true
+            }
+            return false
+        }
     }
 }

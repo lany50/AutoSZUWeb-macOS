@@ -38,13 +38,14 @@ enum SZUMenuBarIcon {
         case .online: return "graduationcap.fill"
         case .authenticating: return "arrow.triangle.2.circlepath"
         case .offline: return "exclamationmark.triangle.fill"
-        case .paused, .waiting: return "pause.circle.fill"
+        case .paused: return "pause.circle.fill"
+        case .waiting: return "clock.fill"
         case .attention: return "exclamationmark.circle.fill"
         case .unknown: return "ellipsis.circle"
         }
     }
 
     private static func accessibleText(for state: CampusNetworkSnapshot.State) -> String {
-        "深圳大学校徽，校园网\(state.displayName)"
+        "深圳大学校徽，\(state.displayName)"
     }
 }

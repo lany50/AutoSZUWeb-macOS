@@ -133,7 +133,7 @@ struct CampusNetworkTabView: View {
     // MARK: - 状态
 
     private var statusCard: some View {
-        let snapshot = network.snapshot
+        let snapshot = network.displaySnapshot
         return SZUCard(padding: 16) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
@@ -158,6 +158,8 @@ struct CampusNetworkTabView: View {
                         } icon: {
                             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(SZUTheme.warning())
                         }
+                    } else if snapshot.state == .online && network.snapshot.state != .online {
+                        Text(snapshot.isRecognizedCampus ? "通过系统网络可上网，直连探测未通过" : snapshot.summary)
                     } else if workspaceVisible, network.isEngineRunning, snapshot.state == .online, snapshot.nextCheckAt != nil {
                         TimelineView(.periodic(from: .now, by: 1)) { tick in
                             Text(snapshot.displaySnapshot(at: tick.date).summary(at: tick.date))
@@ -184,7 +186,7 @@ struct CampusNetworkTabView: View {
                     Text("最近认证 \(snapshot.lastAuthTime) · \(snapshot.lastAuthMethod)\(snapshot.lastAuthOK ? " · 已接受" : " · 未通过")")
                         .font(SZUTheme.supporting)
                         .foregroundStyle(SZUTheme.supportingText)
-                } else if !snapshot.retryText.isEmpty && snapshot.automaticLoginWarning == nil {
+                } else if snapshot.state != .online && !snapshot.retryText.isEmpty && snapshot.automaticLoginWarning == nil {
                     Text(snapshot.retryText)
                         .font(SZUTheme.supporting)
                         .foregroundStyle(SZUTheme.supportingText)
@@ -210,7 +212,7 @@ struct CampusNetworkTabView: View {
 
     private var stateColor: Color {
         guard network.isEngineRunning else { return SZUTheme.neutral() }
-        switch network.snapshot.state {
+        switch network.displaySnapshot.state {
         case .online: return SZUTheme.success()
         case .authenticating: return SZUTheme.accent
         case .offline, .attention: return SZUTheme.danger()

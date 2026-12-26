@@ -356,6 +356,14 @@ namespace
                 Status::SetCampusVerifiedAt(0);
 #endif
                 if (!knownNetwork.empty()) History::Record("network", "网络出口或配置已变化", "旧门户识别结果已作废");
+                // Drop the old campus label before potentially slow DNS and portal probes.
+                if (!knownNetwork.empty() && enabled)
+                {
+                    Status::SetState(Status::State::Waiting, "正在识别当前网络");
+                    Status::SetNetwork("正在识别…", env.localIp);
+                    Status::SetLatency(-1);
+                    Status::SetRetry("正在识别当前网络");
+                }
                 knownNetwork = env.Key();
                 ordinaryRetry.NetworkChanged();
                 if (!Observation::SamePhysicalNetwork(context.env, env)) dormRetry.policy.NetworkChanged();
@@ -585,7 +593,7 @@ namespace
             if (action == Monitor::Action::Waiting && !investigate)
             {
                 Status::SetRetry(env.linkLocalOnly ? "等待 Wi-Fi 完成 DHCP 地址分配" : "待命：未提交账号密码");
-                Status::SetState(Status::State::Waiting, context.evidence);
+                Status::SetState(Status::State::Waiting, context.evidence, !env.localIp.empty() && !env.linkLocalOnly);
                 wait(env.localIp.empty() ? 5 : 30);
                 continue;
             }
@@ -672,7 +680,7 @@ namespace
 #endif
                 const auto reason = direct.dnsFailures > 0 ? "物理网络 DNS 或外网探测未通过" :
                     (context.session == Observation::Session::Online ? "门户显示在线，外网探测未通过" : "外网检测失败，认证状态仍不明确");
-                Status::SetState(Status::State::Attention, reason);
+                Status::SetState(Status::State::Attention, reason, context.session == Observation::Session::Online);
                 Status::SetRetry(std::to_string(delay) + " 秒后复查；可运行诊断或手动恢复");
                 if (delay == 2) History::Record("uncertain", "等待确认故障原因", reason);
                 wait(delay); continue;

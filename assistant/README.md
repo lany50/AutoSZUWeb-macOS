@@ -1,6 +1,6 @@
 # 深大助手
 
-在 macOS 菜单栏点校徽，可以看下一条预约、体育待支付订单及校园网状态。[v3.1.1 发布说明](../docs/releases/3.1.1.md)
+在 macOS 菜单栏点校徽，可以看下一条预约、体育待支付订单及校园网状态。[v3.1.3 发布说明](../docs/releases/3.1.3.md)
 
 [下载 Apple Silicon 正式版](https://github.com/lany50/AutoSZUWeb-macOS/releases/latest) · [安装和开发说明](../README.md) · [旧版迁移](docs/MIGRATION.md)
 

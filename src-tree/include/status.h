@@ -35,9 +35,10 @@ namespace Status
         long long nextCheckTime = 0;
         unsigned probeCount = 0;
         bool powerSaving = true;
+        bool checkSystemPath = false;
     };
 
-    void SetState(State state, const std::string& detail = std::string());
+    void SetState(State state, const std::string& detail = std::string(), bool checkSystemPath = false);
     void SetAutoAuth(bool enabled);
     void SetLatency(int milliseconds);
     // Publish a positive timestamp only after setting the verified network and online state.

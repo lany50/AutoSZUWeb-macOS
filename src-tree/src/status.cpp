@@ -38,7 +38,7 @@ namespace
 
 namespace Status
 {
-    void SetState(State state, const std::string& detail)
+    void SetState(State state, const std::string& detail, bool checkSystemPath)
     {
         Change change;
         // 只在真正进入在线态时打点，避免每轮都刷新在线时长。
@@ -50,6 +50,7 @@ namespace Status
             gSnapshot.campusVerifiedAt = 0;
         }
         gSnapshot.state = state;
+        gSnapshot.checkSystemPath = checkSystemPath;
         gSnapshot.detail = detail;
     }
 

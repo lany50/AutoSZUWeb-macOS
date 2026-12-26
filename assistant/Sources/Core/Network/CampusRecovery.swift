@@ -144,7 +144,7 @@ struct CampusSupportReport {
         let host = safeVersion(bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
         let build = Int(bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "").map(String.init) ?? "未知"
         let os = ProcessInfo.processInfo.operatingSystemVersion
-        let state = snapshot.state == .online ? "外网可用" : snapshot.state.displayName
+        let state = snapshot.connectionTitle
         return [
             "深大助手 \(host)（构建 \(build)） · 内核 \(safeVersion(engineVersion))",
             "macOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion)",

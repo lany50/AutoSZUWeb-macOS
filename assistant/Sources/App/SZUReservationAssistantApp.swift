@@ -161,7 +161,7 @@ struct SZUReservationAssistantApp: App {
         MenuBarExtra(isInserted: $showsMenuItem) {
             MenuBarPopoverView(session: session)
         } label: {
-            if let emblem = SZUMenuBarIcon.emblem(for: session.network.snapshot.state, countdown: session.shuttle.chip ?? session.manager.menuCountdown) {
+            if let emblem = SZUMenuBarIcon.emblem(for: session.network.displaySnapshot.state, countdown: session.shuttle.chip ?? session.manager.menuCountdown) {
                 Image(nsImage: emblem)
             } else {
                 Image(systemName: "graduationcap").accessibilityLabel("深大助手")

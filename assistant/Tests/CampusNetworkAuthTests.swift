@@ -3,6 +3,34 @@ import XCTest
 
 @MainActor
 final class CampusNetworkAuthTests: XCTestCase {
+    func testExternalNetworkDoesNotImplyCampusLogin() {
+        var sample = CampusNetworkSnapshot(json: ["state": "online", "network_label": "其他或未确认网络"])
+        XCTAssertEqual(sample.connectionTitle, "未识别到校园网")
+        XCTAssertEqual(sample.summary, "当前网络可上网，校园网自动认证待命")
+        sample.networkLabel = "深大宿舍区 ePortal"
+        XCTAssertEqual(sample.connectionTitle, "宿舍区 · 可上网")
+    }
+
+    func testSystemCheckNeverMasksCredentialOrStaleState() {
+        var sample = CampusNetworkSnapshot(json: ["state": "attention", "ip": "192.0.2.1",
+            "check_system_path": true, "updated_at": 1.0])
+        XCTAssertTrue(sample.needsSystemCheck)
+        sample.networkLabel = "深大教学区 SRun"
+        XCTAssertEqual(sample.forDisplay(systemOnline: true).connectionTitle, "教学区 · 可上网")
+        XCTAssertEqual(sample.forDisplay(systemOnline: false).state, .attention)
+        XCTAssertEqual(sample.state, .attention)
+        XCTAssertFalse(sample.displaySnapshot(at: Date()).needsSystemCheck)
+        sample.state = .paused
+        XCTAssertFalse(sample.needsSystemCheck)
+        sample.state = .waiting
+        XCTAssertTrue(sample.needsSystemCheck)
+        sample.networkLabel = "其他或未确认网络"
+        XCTAssertEqual(sample.forDisplay(systemOnline: true).connectionTitle, "未识别到校园网")
+        sample.retryBlocked = true
+        XCTAssertEqual(sample.forDisplay(systemOnline: true).state, .waiting)
+        XCTAssertFalse(sample.needsSystemCheck)
+    }
+
     func testLocalComparisonOnlyUsesFullCampusCardAndPreservesExactPassword() {
         func input(_ card: String, _ password: String) -> String? {
             CampusPasswordComparison.input(for: .init(campusCardNumber: card, studentId: "99990000", password: password))
@@ -70,6 +98,7 @@ final class CampusNetworkAuthTests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         var sample = CampusNetworkSnapshot()
         sample.state = .online
+        sample.networkLabel = "深大教学区 SRun"
         sample.updatedAt = now
         sample.nextCheckAt = now.addingTimeInterval(45)
         XCTAssertEqual(sample.summary(at: now.addingTimeInterval(30)), "外网可用 · 15 秒后复查")
@@ -172,6 +201,7 @@ final class CampusNetworkAuthTests: XCTestCase {
         let check = CampusNetworkController.manualCheck(status: 1, output: waiting, completedAt: now)
         var sample = CampusNetworkSnapshot()
         sample.state = .online
+        sample.networkLabel = "深大教学区 SRun"
         sample.updatedAt = now.addingTimeInterval(12)
         sample.networkLabel = "深大教学区 SRun"
         sample.monitorInterval = 30

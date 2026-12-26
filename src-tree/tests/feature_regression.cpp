@@ -60,6 +60,11 @@ namespace
 }
 int main()
 {
+    Status::SetState(Status::State::Attention, "probe", true);
+    if (!Status::Get().checkSystemPath) return 1;
+    Status::SetState(Status::State::Attention, "configuration");
+    if (Status::Get().checkSystemPath) return 1;
+    Status::SetState(Status::State::Unknown);
     using Auth::Failure;
     using Monitor::Action;
     const auto Decide = [](bool enabled, bool manual, bool confirmed, bool online, bool directOnline,

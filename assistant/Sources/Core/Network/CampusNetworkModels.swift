@@ -14,7 +14,7 @@ public struct CampusNetworkSnapshot: Sendable, Equatable {
 
         public var displayName: String {
             switch self {
-            case .online: return "已认证"
+            case .online: return "可上网"
             case .offline: return "未认证"
             case .authenticating: return "认证中"
             case .paused: return "已暂停"
@@ -29,6 +29,29 @@ public struct CampusNetworkSnapshot: Sendable, Equatable {
     }
 
     public var state: State = .unknown
+    var checkSystemPath = false
+
+    var needsSystemCheck: Bool {
+        checkSystemPath && !ip.isEmpty && autoAuth && !retryBlocked && !authInProgress &&
+            (state == .waiting || state == .attention)
+    }
+
+    func forDisplay(systemOnline: Bool) -> Self {
+        var value = self
+        if systemOnline && value.needsSystemCheck {
+            value.state = .online
+            value.latencyMs = -1
+            value.nextCheckAt = nil
+        }
+        return value
+    }
+
+    var connectionTitle: String {
+        guard state == .online else { return state.displayName }
+        if !isRecognizedCampus { return "未识别到校园网" }
+        return networkLabel == "深大教学区 SRun" ? "教学区 · 可上网" : "宿舍区 · 可上网"
+    }
+
     public var stateText: String = ""
     public var detail: String = ""
     public var networkLabel: String = ""
@@ -63,6 +86,7 @@ public struct CampusNetworkSnapshot: Sendable, Equatable {
         if let raw = json["state"] as? String, let parsed = State(rawValue: raw) {
             state = parsed
         }
+        checkSystemPath = json["check_system_path"] as? Bool ?? false
         stateText = json["state_text"] as? String ?? ""
         detail = json["detail"] as? String ?? ""
         networkLabel = json["network_label"] as? String ?? ""
@@ -122,6 +146,9 @@ public struct CampusNetworkSnapshot: Sendable, Equatable {
     func summary(at now: Date) -> String {
         switch state {
         case .online:
+            if !isRecognizedCampus {
+                return autoAuth ? "当前网络可上网，校园网自动认证待命" : "当前网络可上网，自动认证已关闭"
+            }
             if let next = nextCheckAt {
                 let remaining = next.timeIntervalSince(now)
                 guard remaining > 0 else { return "外网可用 · 等待复查结果" }
